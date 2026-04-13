@@ -7,7 +7,7 @@
 
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useSearchParams, useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -27,7 +27,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ArrowLeft, Plus, Pencil, Trash2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Plus, Pencil, Trash2, RefreshCw, Copy as CopyIcon } from 'lucide-react';
 import {
   BillingDisplay,
   ModelProviderForm,
@@ -36,10 +36,21 @@ import {
 } from '@/components/models';
 import { ConfirmDialog, LoadingSpinner, ErrorState } from '@/components/common';
 import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+  DialogDescription,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
   useModel,
   useModelStats,
   useModelProviderStats,
   useProviders,
+  useCreateModel,
   useCreateModelProvider,
   useUpdateModelProvider,
   useDeleteModelProvider,
@@ -140,6 +151,7 @@ export default function ModelDetailPage() {
 function ModelDetailContent() {
   const t = useTranslations('models');
   const tCommon = useTranslations('common');
+  const router = useRouter();
   const searchParams = useSearchParams();
   const requestedModelParam = searchParams.get('model');
   const requestedModel = requestedModelParam ? decodeURIComponent(requestedModelParam) : '';
@@ -236,6 +248,7 @@ function ModelDetailContent() {
   const createMutation = useCreateModelProvider();
   const updateMutation = useUpdateModelProvider();
   const deleteMutation = useDeleteModelProvider();
+  const createModelMutation = useCreateModel();
 
   // Sync ordered providers when model data loads
   useEffect(() => {
@@ -312,6 +325,69 @@ function ModelDetailContent() {
     }
   };
 
+  const [copying, setCopying] = useState(false);
+  const [copyDialogOpen, setCopyDialogOpen] = useState(false);
+  const [copyName, setCopyName] = useState('');
+  const handleCopyModel = () => {
+    if (!model) return;
+    setCopyName(`${model.requested_model}_copy`);
+    setCopyDialogOpen(true);
+  };
+  const handleConfirmCopy = async () => {
+    if (!model || !copyName.trim()) return;
+    setCopying(true);
+    try {
+      const newName = copyName.trim();
+      await createModelMutation.mutateAsync({
+        requested_model: newName,
+        strategy: model.strategy,
+        model_type: model.model_type,
+        is_active: model.is_active,
+        input_price: model.input_price,
+        output_price: model.output_price,
+        billing_mode: model.billing_mode,
+        per_request_price: model.per_request_price,
+        per_image_price: model.per_image_price,
+        tiered_pricing: model.tiered_pricing,
+        cache_billing_enabled: model.cache_billing_enabled,
+        cached_input_price: model.cached_input_price,
+        cached_output_price: model.cached_output_price,
+      });
+      if (model.providers && model.providers.length > 0) {
+        for (const provider of model.providers) {
+          try {
+            await createMutation.mutateAsync({
+              requested_model: newName,
+              provider_id: provider.provider_id,
+              target_model_name: provider.target_model_name,
+              provider_rules: provider.provider_rules ?? undefined,
+              input_price: provider.input_price,
+              output_price: provider.output_price,
+              billing_mode: provider.billing_mode ?? 'token_flat',
+              per_request_price: provider.per_request_price,
+              per_image_price: provider.per_image_price,
+              tiered_pricing: provider.tiered_pricing,
+              cache_billing_enabled: provider.cache_billing_enabled,
+              cached_input_price: provider.cached_input_price,
+              cached_output_price: provider.cached_output_price,
+              priority: provider.priority,
+              weight: provider.weight,
+              is_active: provider.is_active,
+            });
+          } catch {
+            // Best effort: continue copying other providers
+          }
+        }
+      }
+      setCopyDialogOpen(false);
+      router.push(`/models/detail?model=${encodeURIComponent(newName)}`);
+    } catch {
+      // Errors surfaced via mutation onError toast
+    } finally {
+      setCopying(false);
+    }
+  };
+
   const getStrategyLabel = (strategy: SelectionStrategy) => {
     switch (strategy) {
       case 'cost_first':
@@ -380,6 +456,15 @@ function ModelDetailContent() {
           <h1 className="text-2xl font-bold font-mono">{model.requested_model}</h1>
           <p className="mt-1 text-muted-foreground">{t('detail.title')}</p>
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={handleCopyModel}
+          className="ml-auto"
+        >
+          <CopyIcon className="mr-2 h-4 w-4" suppressHydrationWarning />
+          {t('actions.copyModel')}
+        </Button>
       </div>
 
       <Card>
@@ -808,6 +893,34 @@ function ModelDetailContent() {
         destructive
         loading={deleteMutation.isPending}
       />
+
+      <Dialog open={copyDialogOpen} onOpenChange={setCopyDialogOpen}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle>{t('actions.copyModel')}</DialogTitle>
+            <DialogDescription>{t('detail.copyModelDescription')}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label>{t('form.requestedModelLabel')}</Label>
+            <Input
+              value={copyName}
+              onChange={(e) => setCopyName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleConfirmCopy();
+              }}
+              autoFocus
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCopyDialogOpen(false)} disabled={copying}>
+              {tCommon('cancel')}
+            </Button>
+            <Button onClick={handleConfirmCopy} disabled={copying || !copyName.trim()}>
+              {copying ? t('actions.copying') : tCommon('save')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

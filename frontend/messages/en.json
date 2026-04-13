@@ -130,12 +130,15 @@
         "lastUsed": "Last Used",
         "actions": "Actions",
         "dailyCost": "Today",
-        "weeklyCost": "This Week"
+        "weeklyCost": "This Week",
+        "allowedModels": "Model Restriction"
       },
       "status": {
         "active": "Active",
         "inactive": "Inactive"
-      }
+      },
+      "allModelsAllowed": "All models",
+      "modelsRestricted": "models"
     },
     "toasts": {
       "copied": "API Key copied to clipboard",
@@ -162,7 +165,10 @@
       "monthlyLimitLabel": "Monthly",
       "limitPlaceholder": "No limit",
       "limitInvalid": "Please enter a valid amount",
-      "limitHint": "Leave empty for no limit. Requests will be rejected when the limit is reached."
+      "limitHint": "Leave empty for no limit. Requests will be rejected when the limit is reached.",
+      "modelRestrictionLabel": "Allowed Models",
+      "modelRestrictionHint": "Leave unselected to allow all models. When models are selected, this key can only access those models.",
+      "noModels": "No models available"
     },
     "success": {
       "title": "API Key Created Successfully",
@@ -346,7 +352,9 @@
       "export": "Export",
       "modelTest": "Model Test",
       "matchTest": "Match Test",
-      "addProvider": "Add Provider"
+      "addProvider": "Add Provider",
+      "copyModel": "Copy Model",
+      "copying": "Copying..."
     },
     "dialogs": {
       "deleteModelMappingTitle": "Delete Model Mapping",
@@ -487,7 +495,8 @@
       "circuitBreakerResetFailed": "Reset failed, please try again",
       "cbClosed": "Normal",
       "cbClosedTooltip": "Click to ban this provider",
-      "reorderFailed": "Reorder failed, please try again"
+      "reorderFailed": "Reorder failed, please try again",
+      "copyModelDescription": "Enter new model name. All configurations and providers will be copied."
     },
     "providerForm": {
       "editTitle": "Edit Provider Configuration",

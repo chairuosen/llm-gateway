@@ -44,6 +44,7 @@ class SQLAlchemyApiKeyRepository(ApiKeyRepository):
             daily_cost_limit=float(entity.daily_cost_limit) if entity.daily_cost_limit is not None else None,
             weekly_cost_limit=float(entity.weekly_cost_limit) if entity.weekly_cost_limit is not None else None,
             monthly_cost_limit=float(entity.monthly_cost_limit) if entity.monthly_cost_limit is not None else None,
+            allowed_models=list(entity.allowed_models) if entity.allowed_models is not None else None,
         )
     
     async def create(self, data: ApiKeyCreate, key_value: str) -> ApiKeyModel:
@@ -52,6 +53,7 @@ class SQLAlchemyApiKeyRepository(ApiKeyRepository):
             key_name=data.key_name,
             key_value=key_value,
             is_active=True,
+            allowed_models=data.allowed_models,
         )
         self.session.add(entity)
         await self.session.commit()

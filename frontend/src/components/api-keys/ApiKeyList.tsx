@@ -17,7 +17,7 @@ import {
 } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Pencil, Trash2, Copy, Check, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { Pencil, Trash2, Copy, Check, Eye, EyeOff, Loader2, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiKey } from '@/types';
 import { formatDateTime, getActiveStatus, formatUsdCompact } from '@/lib/utils';
@@ -100,6 +100,7 @@ export function ApiKeyList({
         <TableRow>
           <TableHead className="w-[60px]">{t('list.columns.id')}</TableHead>
           <TableHead>{t('list.columns.name')}</TableHead>
+          <TableHead>{t('list.columns.allowedModels')}</TableHead>
           <TableHead>{t('list.columns.key')}</TableHead>
           <TableHead>{t('list.columns.dailyCost')}</TableHead>
           <TableHead>{t('list.columns.weeklyCost')}</TableHead>
@@ -124,6 +125,18 @@ export function ApiKeyList({
                 {apiKey.id}
               </TableCell>
               <TableCell className="font-medium">{apiKey.key_name}</TableCell>
+              <TableCell className="max-w-[200px]">
+                {apiKey.allowed_models && apiKey.allowed_models.length > 0 ? (
+                  <div className="flex items-center gap-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-blue-500 shrink-0" suppressHydrationWarning />
+                    <span className="text-xs text-muted-foreground" title={apiKey.allowed_models.join(', ')}>
+                      {apiKey.allowed_models.length} {t('list.modelsRestricted')}
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-xs text-muted-foreground">{t('list.allModelsAllowed')}</span>
+                )}
+              </TableCell>
               <TableCell>
                 <div className="flex items-center gap-2">
                   <code className="text-sm font-mono">

@@ -282,6 +282,8 @@ class ApiKey(Base):
     weekly_cost_limit: Mapped[Optional[float]] = mapped_column(Numeric(10, 6), nullable=True)
     # Monthly spending limit (USD), None = no limit
     monthly_cost_limit: Mapped[Optional[float]] = mapped_column(Numeric(10, 6), nullable=True)
+    # Allowed models (JSON list of model names), None = no restriction (all models allowed)
+    allowed_models: Mapped[Optional[list]] = mapped_column(SQLiteJSON, nullable=True)
 
     # Relationship: Request logs for this Key
     logs: Mapped[list["RequestLog"]] = relationship("RequestLog", back_populates="api_key")

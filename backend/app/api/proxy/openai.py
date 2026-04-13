@@ -12,8 +12,18 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 
 from app.api.deps import CurrentApiKey, ModelServiceDep, ProxyServiceDep
-from app.common.errors import AppError
+from app.common.errors import AppError, AuthenticationError
 from app.common.proxy_headers import sanitize_upstream_response_headers
+
+
+def _check_model_access(api_key: CurrentApiKey, model_name: str | None) -> None:
+    """Check if the API key is allowed to access the requested model."""
+    if api_key.allowed_models and model_name:
+        if model_name not in api_key.allowed_models:
+            raise AuthenticationError(
+                message=f"[LLM-Gateway] API key '{api_key.key_name}' is not allowed to access model '{model_name}'",
+                code="model_not_allowed",
+            )
 
 router = APIRouter(tags=["Proxy - OpenAI"])
 
@@ -32,16 +42,18 @@ async def list_models(
         items, _total = await service.get_all_mappings(
             is_active=True, page=1, page_size=1000
         )
+        models = [
+            {
+                "id": item.requested_model,
+                "object": "model",
+                "owned_by": "system",
+            }
+            for item in items
+            if not api_key.allowed_models or item.requested_model in api_key.allowed_models
+        ]
         return {
             "object": "list",
-            "data": [
-                {
-                    "id": item.requested_model,
-                    "object": "model",
-                    "owned_by": "system",
-                }
-                for item in items
-            ],
+            "data": models,
         }
     except AppError as e:
         return JSONResponse(content=e.to_dict(), status_code=e.status_code)
@@ -58,6 +70,7 @@ async def _handle_proxy_request_with_body(
     Handle generic proxy request logic with an already parsed body.
     """
     try:
+        _check_model_access(api_key, body.get("model"))
         headers = dict(request.headers)
 
         # Determine if it's a streaming request
@@ -361,6 +374,7 @@ async def _handle_proxy_request_openai_responses(
     """
     try:
         body = await request.json()
+        _check_model_access(api_key, body.get("model"))
         headers = dict(request.headers)
 
         is_stream = body.get("stream", False)

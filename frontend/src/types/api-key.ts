@@ -19,11 +19,14 @@ export interface ApiKey {
   daily_cost_limit?: number | null;
   weekly_cost_limit?: number | null;
   monthly_cost_limit?: number | null;
+  // Allowed models, null = no restriction
+  allowed_models?: string[] | null;
 }
 
 /** Create API Key Request */
 export interface ApiKeyCreate {
   key_name: string;
+  allowed_models?: string[] | null;
 }
 
 /** Update API Key Request */
@@ -33,6 +36,7 @@ export interface ApiKeyUpdate {
   daily_cost_limit?: number | null;
   weekly_cost_limit?: number | null;
   monthly_cost_limit?: number | null;
+  allowed_models?: string[] | null;
 }
 
 /** API Key List Query Params */

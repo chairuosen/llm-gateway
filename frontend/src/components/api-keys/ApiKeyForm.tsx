@@ -5,7 +5,7 @@
 
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useForm } from 'react-hook-form';
 import {
@@ -20,9 +20,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
-import { Copy, Check, AlertCircle } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Copy, Check, AlertCircle, X } from 'lucide-react';
 import { ApiKey, ApiKeyCreate, ApiKeyUpdate } from '@/types';
 import { isValidKeyName, copyToClipboard } from '@/lib/utils';
+import { useModels } from '@/lib/hooks';
 
 interface ApiKeyFormProps {
   /** Whether dialog is open */
@@ -64,7 +66,12 @@ export function ApiKeyForm({
   // Check if edit mode
   const isEdit = !!apiKey;
   const [copied, setCopied] = useState(false);
-  
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
+
+  // Fetch all models for the multi-select
+  const { data: modelsData } = useModels({ page: 1, page_size: 1000 });
+  const allModels = useMemo(() => modelsData?.items ?? [], [modelsData?.items]);
+
   // Form control
   const {
     register,
@@ -95,6 +102,7 @@ export function ApiKeyForm({
         weekly_cost_limit: apiKey.weekly_cost_limit != null ? String(apiKey.weekly_cost_limit) : '',
         monthly_cost_limit: apiKey.monthly_cost_limit != null ? String(apiKey.monthly_cost_limit) : '',
       });
+      setSelectedModels(apiKey.allowed_models ?? []);
     } else {
       reset({
         key_name: '',
@@ -103,6 +111,7 @@ export function ApiKeyForm({
         weekly_cost_limit: '',
         monthly_cost_limit: '',
       });
+      setSelectedModels([]);
     }
     setCopied(false);
   }, [apiKey, reset, open]);
@@ -114,8 +123,23 @@ export function ApiKeyForm({
     return isNaN(n) ? null : n;
   };
 
+  // Toggle model selection
+  const toggleModel = (modelName: string) => {
+    setSelectedModels((prev) =>
+      prev.includes(modelName)
+        ? prev.filter((m) => m !== modelName)
+        : [...prev, modelName]
+    );
+  };
+
+  // Remove a selected model
+  const removeModel = (modelName: string) => {
+    setSelectedModels((prev) => prev.filter((m) => m !== modelName));
+  };
+
   // Submit form
   const onFormSubmit = (data: FormData) => {
+    const allowedModels = selectedModels.length > 0 ? selectedModels : null;
     if (isEdit) {
       onSubmit({
         key_name: data.key_name,
@@ -123,10 +147,12 @@ export function ApiKeyForm({
         daily_cost_limit: parseLimit(data.daily_cost_limit),
         weekly_cost_limit: parseLimit(data.weekly_cost_limit),
         monthly_cost_limit: parseLimit(data.monthly_cost_limit),
+        allowed_models: allowedModels,
       });
     } else {
       onSubmit({
         key_name: data.key_name,
+        allowed_models: allowedModels,
       });
     }
   };
@@ -153,7 +179,7 @@ export function ApiKeyForm({
               {t('success.description')}
             </DialogDescription>
           </DialogHeader>
-          
+
           <div className="space-y-4">
             <div className="flex items-center gap-2 rounded-md border bg-muted/50 p-3">
               <AlertCircle className="h-5 w-5 text-yellow-500" suppressHydrationWarning />
@@ -161,12 +187,12 @@ export function ApiKeyForm({
                 {t('success.notice')}
               </span>
             </div>
-            
+
             <div className="space-y-2">
               <Label>{t('form.keyNameLabel')}</Label>
               <Input value={createdKey.key_name} disabled />
             </div>
-            
+
             <div className="space-y-2">
               <Label>{t('form.keyLabel')}</Label>
               <div className="flex gap-2">
@@ -202,11 +228,11 @@ export function ApiKeyForm({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[400px]">
+      <DialogContent className="sm:max-w-[500px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEdit ? t('form.editTitle') : t('form.newTitle')}</DialogTitle>
         </DialogHeader>
-        
+
         <form onSubmit={handleSubmit(onFormSubmit)} className="space-y-4">
           {/* Name */}
           <div className="space-y-2">
@@ -224,6 +250,54 @@ export function ApiKeyForm({
             {errors.key_name && (
               <p className="text-sm text-destructive">{errors.key_name.message}</p>
             )}
+          </div>
+
+          {/* Model Restriction */}
+          <div className="space-y-2">
+            <Label>{t('form.modelRestrictionLabel')}</Label>
+            {selectedModels.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {selectedModels.map((m) => (
+                  <Badge key={m} variant="secondary" className="gap-1 pr-1">
+                    <code className="text-xs">{m}</code>
+                    <button
+                      type="button"
+                      className="ml-0.5 rounded-full p-0.5 hover:bg-muted-foreground/20"
+                      onClick={() => removeModel(m)}
+                    >
+                      <X className="h-3 w-3" suppressHydrationWarning />
+                    </button>
+                  </Badge>
+                ))}
+              </div>
+            )}
+            <div className="border rounded-md max-h-40 overflow-y-auto">
+              {allModels.length === 0 ? (
+                <p className="p-2 text-sm text-muted-foreground">{t('form.noModels')}</p>
+              ) : (
+                allModels.map((model) => {
+                  const isSelected = selectedModels.includes(model.requested_model);
+                  return (
+                    <label
+                      key={model.requested_model}
+                      className="flex items-center gap-2 px-3 py-1.5 hover:bg-muted/50 cursor-pointer border-b last:border-b-0"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleModel(model.requested_model)}
+                        className="rounded"
+                      />
+                      <code className="text-xs flex-1 truncate">{model.requested_model}</code>
+                      <Badge variant="outline" className="text-xs text-muted-foreground">
+                        {model.model_type}
+                      </Badge>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">{t('form.modelRestrictionHint')}</p>
           </div>
 
           {/* Status */}

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Header, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app.api.deps import CurrentApiKey, ProxyServiceDep
-from app.common.errors import AppError
+from app.common.errors import AppError, AuthenticationError
 from app.common.proxy_headers import sanitize_upstream_response_headers
 
 router = APIRouter(tags=["Proxy - Anthropic"])
@@ -31,6 +31,14 @@ async def create_message(
     """
     try:
         body = await request.json()
+        # Check model access restriction
+        if api_key.allowed_models:
+            model_name = body.get("model")
+            if model_name and model_name not in api_key.allowed_models:
+                raise AuthenticationError(
+                    message=f"[LLM-Gateway] API key '{api_key.key_name}' is not allowed to access model '{model_name}'",
+                    code="model_not_allowed",
+                )
         headers = dict(request.headers)
         
         # Determine if it's a streaming request
