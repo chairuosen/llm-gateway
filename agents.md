@@ -168,7 +168,61 @@ docs/changes/              ← 详情文件目录
 
 开始任务前，先快速扫一眼 `CHANGELOG.md` 了解近期改动方向，遇到相关模块时可点进详情文件了解完整背景。
 
-## 重要注意事项
+## 回退规则（必须遵守）
+
+**每次开始一个开发任务前，必须先告知用户回退命令，再动手。**
+
+### 无数据库修改的任务
+
+只改代码/配置文件，告诉用户：
+
+```bash
+# 回退本次代码改动（未提交状态）
+git checkout -- <改动的文件列表>
+
+# 若已 docker 部署，同步回退容器
+docker compose up -d --build
+```
+
+### 有数据库修改的任务（新增/删除表字段）
+
+除代码回退命令外，额外提供 **数据库回退脚本**，写成临时文件 `rollback_<任务简称>.sql`（或 `.sh`），内容示例：
+
+```sql
+-- rollback_add_xxx_column.sql
+ALTER TABLE api_keys DROP COLUMN IF EXISTS allowed_models;
+```
+
+执行方式（PostgreSQL）：
+```bash
+docker exec -i llm-gateway-postgres-1 psql -U llm_gateway -d llm_gateway < rollback_xxx.sql
+```
+
+执行方式（SQLite，如使用本地 SQLite）：
+```bash
+# SQLite 不支持 DROP COLUMN（旧版），需重建表，脚本中注明
+```
+
+### 格式要求
+
+开始任务时，输出如下格式：
+
+```
+⚠️ 回退方案
+代码回退：git checkout -- path/to/file1 path/to/file2 && docker compose up -d --build
+数据库回退：（无 / 或 执行 rollback_xxx.sql）
+```
+
+任务结束后，若有临时回退脚本，提示用户确认无误后可删除：
+```bash
+rm rollback_xxx.sql
+```
+
+### 目的
+
+当项目挂了、Claude 也挂了时，用户只需执行上述命令即可独立回退，无需依赖 Claude。
+
+
 
 - **时间统一 UTC**：`app.common.time` 提供 `utc_now()` / `to_utc_naive()` / `ensure_utc()`，数据库存 naive datetime
 - **Pydantic v2**：update 场景用 `model_dump(exclude_unset=True)` 避免覆盖未传字段
