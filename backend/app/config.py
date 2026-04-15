@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     # First-token timeout for streaming requests (seconds).
     # If no content chunk is received within this window, the request is
     # treated as a 504 and the retry handler switches to the next provider.
-    STREAM_FIRST_TOKEN_TIMEOUT: int = 60
+    STREAM_FIRST_TOKEN_TIMEOUT: int = 180
 
     # API Key Config
     # Generated API Key prefix
