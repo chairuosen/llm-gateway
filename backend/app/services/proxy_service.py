@@ -19,7 +19,6 @@ from app.common.protocol_conversion import (
     convert_stream_for_user,
     normalize_protocol,
 )
-from app.common.stream_to_response import StreamResponseCollector, is_stream_eligible
 from app.common.provider_protocols import resolve_implementation_protocol
 from app.common.proxy import build_proxy_config
 from app.common.sanitizer import sanitize_headers
@@ -28,7 +27,6 @@ from app.common.time import utc_now
 from app.common.token_counter import get_token_counter
 from app.common.usage_extractor import extract_usage_details
 from app.common.utils import generate_trace_id
-from app.config import get_settings
 from app.domain.log import RequestLogCreate
 from app.domain.model import ModelMapping, ModelMappingProviderResponse
 from app.domain.provider import Provider
@@ -299,9 +297,7 @@ class ProxyService:
                 requested_model=requested_model,
                 is_active=None,
             )
-            provider_mappings = [
-                pm for pm in all_mappings if pm.provider_id == force_provider_id
-            ]
+            provider_mappings = [pm for pm in all_mappings if pm.provider_id == force_provider_id]
             if not provider_mappings:
                 raise ServiceError(
                     message=f"Provider id={force_provider_id} is not configured for model '{requested_model}'",
@@ -338,8 +334,7 @@ class ProxyService:
             eligible_provider_mappings = [
                 pm
                 for pm in provider_mappings
-                if (provider := providers.get(pm.provider_id)) is not None
-                and provider.is_active
+                if (provider := providers.get(pm.provider_id)) is not None and provider.is_active
             ]
             eligible_providers = {pid: p for pid, p in providers.items() if p.is_active}
 
@@ -496,15 +491,9 @@ class ProxyService:
                 model_per_request_price=model_mapping.per_request_price,
                 model_per_image_price=model_mapping.per_image_price,
                 model_tiered_pricing=model_mapping.tiered_pricing,
-                model_cache_billing_enabled=getattr(
-                    model_mapping, "cache_billing_enabled", None
-                ),
-                model_cached_input_price=getattr(
-                    model_mapping, "cached_input_price", None
-                ),
-                model_cached_output_price=getattr(
-                    model_mapping, "cached_output_price", None
-                ),
+                model_cache_billing_enabled=getattr(model_mapping, "cache_billing_enabled", None),
+                model_cached_input_price=getattr(model_mapping, "cached_input_price", None),
+                model_cached_output_price=getattr(model_mapping, "cached_output_price", None),
                 provider_billing_mode=provider_mapping.billing_mode
                 if provider_mapping
                 else None,
@@ -523,19 +512,13 @@ class ProxyService:
                 provider_output_price=provider_mapping.output_price
                 if provider_mapping
                 else None,
-                provider_cache_billing_enabled=getattr(
-                    provider_mapping, "cache_billing_enabled", None
-                )
+                provider_cache_billing_enabled=getattr(provider_mapping, "cache_billing_enabled", None)
                 if provider_mapping
                 else None,
-                provider_cached_input_price=getattr(
-                    provider_mapping, "cached_input_price", None
-                )
+                provider_cached_input_price=getattr(provider_mapping, "cached_input_price", None)
                 if provider_mapping
                 else None,
-                provider_cached_output_price=getattr(
-                    provider_mapping, "cached_output_price", None
-                )
+                provider_cached_output_price=getattr(provider_mapping, "cached_output_price", None)
                 if provider_mapping
                 else None,
             )
@@ -629,12 +612,10 @@ class ProxyService:
                 )
                 if self._use_no_suffix(candidate.provider_options):
                     supplier_path = ""
-                hooked_supplier_body = (
-                    await self._protocol_hooks.after_request_conversion(
-                        supplier_body,
-                        request_protocol,
-                        supplier_protocol,
-                    )
+                hooked_supplier_body = await self._protocol_hooks.after_request_conversion(
+                    supplier_body,
+                    request_protocol,
+                    supplier_protocol,
                 )
                 if hooked_supplier_body is not None:
                     supplier_body = hooked_supplier_body
@@ -652,9 +633,7 @@ class ProxyService:
                 # Track conversion data for logging
                 conversion_data["supplier_protocol"] = supplier_protocol
                 conversion_data["converted_request_body"] = supplier_body
-                conversion_data["upstream_url"] = (
-                    f"{candidate.base_url.rstrip('/')}{supplier_path}"
-                )
+                conversion_data["upstream_url"] = f"{candidate.base_url.rstrip('/')}{supplier_path}"
                 same_protocol = normalize_protocol(
                     request_protocol
                 ) == normalize_protocol(supplier_protocol)
@@ -662,143 +641,6 @@ class ProxyService:
                     candidate.proxy_enabled,
                     candidate.proxy_url,
                 )
-
-                # ── Force streaming upstream for real-time preview ──────────────────
-                # If the downstream (client) request is non-streaming but the path
-                # supports streaming, we force stream=true to the upstream so that
-                # live content can be recorded to Redis while the generation is in
-                # progress.  After all chunks are collected we reassemble the normal
-                # non-streaming JSON body and return it as if nothing changed.
-                if (
-                    not is_image_path
-                    and not supplier_body.get("stream", False)
-                    and is_stream_eligible(supplier_path)
-                ):
-                    forced_stream_body = dict(supplier_body)
-                    forced_stream_body["stream"] = True
-                    collector = StreamResponseCollector(supplier_protocol)
-                    _last_live_update = time.monotonic()
-                    _last_live_len = 0
-
-                    upstream_gen = client.forward_stream(
-                        base_url=candidate.base_url,
-                        api_key=candidate.api_key,
-                        path=supplier_path,
-                        method=method,
-                        headers=headers,
-                        body=forced_stream_body,
-                        target_model=candidate.target_model,
-                        extra_headers=candidate.extra_headers,
-                        extra_query_params=candidate.extra_query_params,
-                        proxy_config=proxy_config,
-                    )
-
-                    initial_resp: Optional[ProviderResponse] = None
-                    try:
-                        first_chunk_bytes, initial_resp = await anext(upstream_gen)
-                    except StopAsyncIteration:
-                        return ProviderResponse(
-                            status_code=502, error="Empty stream from upstream"
-                        )
-
-                    if initial_resp is not None and not initial_resp.is_success:
-                        # Upstream error – collect all chunks and return raw error body
-                        error_chunks = [first_chunk_bytes]
-                        try:
-                            async for chunk, _ in upstream_gen:
-                                error_chunks.append(chunk)
-                        except Exception:
-                            pass
-                        error_body = b"".join(error_chunks)
-                        initial_resp.body = error_body
-                        return initial_resp
-
-                    collector.feed(first_chunk_bytes)
-                    try:
-                        async for chunk_bytes, resp in upstream_gen:
-                            collector.feed(chunk_bytes)
-                            # Throttled live content update to Redis (~1 s interval)
-                            _now = time.monotonic()
-                            if _now - _last_live_update > 1.0:
-                                _cur_text = collector.current_text
-                                if len(_cur_text) > _last_live_len:
-                                    try:
-                                        from app.db.redis import get_redis
-
-                                        _redis = get_redis()
-                                        await _redis.setex(
-                                            f"live:content:{trace_id}", 300, _cur_text
-                                        )
-                                    except Exception:
-                                        pass
-                                    _last_live_len = len(_cur_text)
-                                    _last_live_update = _now
-                    except Exception as stream_err:
-                        logger.warning(
-                            "Stream collection error (non-stream upgrade): %s",
-                            stream_err,
-                        )
-
-                    # Clean up Redis live key
-                    try:
-                        from app.db.redis import get_redis
-
-                        _redis = get_redis()
-                        await _redis.delete(f"live:content:{trace_id}")
-                    except Exception:
-                        pass
-
-                    reconstructed = collector.build_response()
-                    if reconstructed is None:
-                        return ProviderResponse(
-                            status_code=502,
-                            error="Failed to reconstruct response from stream",
-                            first_byte_delay_ms=initial_resp.first_byte_delay_ms
-                            if initial_resp
-                            else None,
-                            total_time_ms=initial_resp.total_time_ms
-                            if initial_resp
-                            else None,
-                        )
-
-                    # If an error event was embedded in the stream (upstream returned 200
-                    # but the SSE payload contained an error), surface it as a 502 so the
-                    # retry handler can switch providers instead of forwarding an empty/
-                    # broken body to the downstream client.
-                    if collector.stream_error is not None:
-                        err_msg, err_type = collector.stream_error
-                        logger.warning(
-                            "Error event in forced-stream response: provider_id=%s, provider_name=%s, "
-                            "error_type=%s, error=%s",
-                            candidate.provider_id,
-                            candidate.provider_name,
-                            err_type,
-                            err_msg,
-                        )
-                        return ProviderResponse(
-                            status_code=502,
-                            error=f"{err_type}: {err_msg}",
-                            first_byte_delay_ms=initial_resp.first_byte_delay_ms
-                            if initial_resp
-                            else None,
-                            total_time_ms=initial_resp.total_time_ms
-                            if initial_resp
-                            else None,
-                        )
-
-                    return ProviderResponse(
-                        status_code=200,
-                        headers=initial_resp.headers if initial_resp else {},
-                        body=reconstructed,
-                        first_byte_delay_ms=initial_resp.first_byte_delay_ms
-                        if initial_resp
-                        else None,
-                        total_time_ms=initial_resp.total_time_ms
-                        if initial_resp
-                        else None,
-                    )
-                # ── Normal (non-forced-stream) path ────────────────────────────────
-
                 return await client.forward(
                     base_url=candidate.base_url,
                     api_key=candidate.api_key,
@@ -861,12 +703,10 @@ class ProxyService:
                 same_protocol = normalize_protocol(
                     request_protocol
                 ) == normalize_protocol(supplier_protocol)
-                hooked_upstream_body = (
-                    await self._protocol_hooks.before_response_conversion(
-                        result.response.body,
-                        request_protocol,
-                        supplier_protocol,
-                    )
+                hooked_upstream_body = await self._protocol_hooks.before_response_conversion(
+                    result.response.body,
+                    request_protocol,
+                    supplier_protocol,
                 )
                 if hooked_upstream_body is None:
                     hooked_upstream_body = result.response.body
@@ -891,12 +731,10 @@ class ProxyService:
                         body=hooked_upstream_body,
                         target_model=result.final_provider.target_model,
                     )
-                hooked_response_body = (
-                    await self._protocol_hooks.after_response_conversion(
-                        response_body,
-                        request_protocol,
-                        supplier_protocol,
-                    )
+                hooked_response_body = await self._protocol_hooks.after_response_conversion(
+                    response_body,
+                    request_protocol,
+                    supplier_protocol,
                 )
                 if hooked_response_body is not None:
                     response_body = hooked_response_body
@@ -977,11 +815,7 @@ class ProxyService:
                 }
 
         # Check for empty upstream response (no text, no tool calls) — not a CB failure
-        if (
-            result.success
-            and result.response.body
-            and self._is_empty_response(result.response.body)
-        ):
+        if result.success and result.response.body and self._is_empty_response(result.response.body):
             logger.warning(
                 "Empty upstream response (no content, no tool calls): provider_id=%s, provider_name=%s",
                 result.final_provider.provider_id if result.final_provider else None,
@@ -1009,13 +843,9 @@ class ProxyService:
             model_per_request_price=model_mapping.per_request_price,
             model_per_image_price=model_mapping.per_image_price,
             model_tiered_pricing=model_mapping.tiered_pricing,
-            model_cache_billing_enabled=getattr(
-                model_mapping, "cache_billing_enabled", None
-            ),
+            model_cache_billing_enabled=getattr(model_mapping, "cache_billing_enabled", None),
             model_cached_input_price=getattr(model_mapping, "cached_input_price", None),
-            model_cached_output_price=getattr(
-                model_mapping, "cached_output_price", None
-            ),
+            model_cached_output_price=getattr(model_mapping, "cached_output_price", None),
             provider_billing_mode=provider_mapping.billing_mode
             if provider_mapping
             else None,
@@ -1034,29 +864,19 @@ class ProxyService:
             provider_output_price=provider_mapping.output_price
             if provider_mapping
             else None,
-            provider_cache_billing_enabled=getattr(
-                provider_mapping, "cache_billing_enabled", None
-            )
+            provider_cache_billing_enabled=getattr(provider_mapping, "cache_billing_enabled", None)
             if provider_mapping
             else None,
-            provider_cached_input_price=getattr(
-                provider_mapping, "cached_input_price", None
-            )
+            provider_cached_input_price=getattr(provider_mapping, "cached_input_price", None)
             if provider_mapping
             else None,
-            provider_cached_output_price=getattr(
-                provider_mapping, "cached_output_price", None
-            )
+            provider_cached_output_price=getattr(provider_mapping, "cached_output_price", None)
             if provider_mapping
             else None,
-            provider_cache_creation_price=getattr(
-                provider_mapping, "cache_creation_price", None
-            )
+            provider_cache_creation_price=getattr(provider_mapping, "cache_creation_price", None)
             if provider_mapping
             else None,
-            model_cache_creation_price=getattr(
-                model_mapping, "cache_creation_price", None
-            ),
+            model_cache_creation_price=getattr(model_mapping, "cache_creation_price", None),
         )
         # Extract cached tokens from usage details.
         # OpenAI semantic: cached_tokens are PART OF input_tokens (split billing).
@@ -1271,12 +1091,10 @@ class ProxyService:
                     target_model=candidate.target_model,
                     options=conversion_options,
                 )
-                hooked_supplier_body = (
-                    await self._protocol_hooks.after_request_conversion(
-                        supplier_body,
-                        request_protocol,
-                        supplier_protocol,
-                    )
+                hooked_supplier_body = await self._protocol_hooks.after_request_conversion(
+                    supplier_body,
+                    request_protocol,
+                    supplier_protocol,
                 )
                 if hooked_supplier_body is not None:
                     supplier_body = hooked_supplier_body
@@ -1294,9 +1112,7 @@ class ProxyService:
                 # Track conversion data for logging
                 stream_conversion_data["supplier_protocol"] = supplier_protocol
                 stream_conversion_data["converted_request_body"] = supplier_body
-                stream_conversion_data["upstream_url"] = (
-                    f"{candidate.base_url.rstrip('/')}{supplier_path}"
-                )
+                stream_conversion_data["upstream_url"] = f"{candidate.base_url.rstrip('/')}{supplier_path}"
             except Exception as e:
                 error_msg = str(e)
                 logger.error(
@@ -1328,27 +1144,8 @@ class ProxyService:
             )
 
             async def wrapped() -> AsyncGenerator[tuple[bytes, ProviderResponse], None]:
-                first_token_timeout = get_settings().STREAM_FIRST_TOKEN_TIMEOUT
                 try:
-                    first_chunk, first_resp = await asyncio.wait_for(
-                        anext(upstream_gen),
-                        timeout=first_token_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        "Stream first-token timeout (%ss): provider_id=%s, provider_name=%s",
-                        first_token_timeout,
-                        candidate.provider_id,
-                        candidate.provider_name,
-                    )
-                    yield (
-                        b"",
-                        ProviderResponse(
-                            status_code=504,
-                            error=f"Stream first-token timeout after {first_token_timeout}s",
-                        ),
-                    )
-                    return
+                    first_chunk, first_resp = await anext(upstream_gen)
                 except StopAsyncIteration:
                     return
 
@@ -1365,9 +1162,7 @@ class ProxyService:
                     # Buffer for complete SSE events (events end with \n\n)
                     event_buffer = b""
 
-                    async def process_chunk(
-                        chunk: bytes,
-                    ) -> AsyncGenerator[bytes, None]:
+                    async def process_chunk(chunk: bytes) -> AsyncGenerator[bytes, None]:
                         nonlocal event_buffer
                         stream_conversion_data["upstream_chunks"].append(chunk)
                         event_buffer += chunk
@@ -1381,10 +1176,12 @@ class ProxyService:
                             event_buffer = event_buffer[delimiter_pos + 2 :]
 
                             # Call hook with complete SSE event
-                            hooked_event = await self._protocol_hooks.before_stream_chunk_conversion(
-                                complete_event,
-                                request_protocol,
-                                supplier_protocol,
+                            hooked_event = (
+                                await self._protocol_hooks.before_stream_chunk_conversion(
+                                    complete_event,
+                                    request_protocol,
+                                    supplier_protocol,
+                                )
                             )
                             if hooked_event is None:
                                 hooked_event = complete_event
@@ -1415,10 +1212,12 @@ class ProxyService:
                     ) == normalize_protocol(supplier_protocol)
                     if same_protocol:
                         async for chunk in upstream_bytes():
-                            hooked_chunk = await self._protocol_hooks.after_stream_chunk_conversion(
-                                chunk,
-                                request_protocol,
-                                supplier_protocol,
+                            hooked_chunk = (
+                                await self._protocol_hooks.after_stream_chunk_conversion(
+                                    chunk,
+                                    request_protocol,
+                                    supplier_protocol,
+                                )
                             )
                             if hooked_chunk is None:
                                 hooked_chunk = chunk
@@ -1431,10 +1230,12 @@ class ProxyService:
                             model=candidate.target_model,
                             input_tokens=input_tokens,
                         ):
-                            hooked_out_chunk = await self._protocol_hooks.after_stream_chunk_conversion(
-                                out_chunk,
-                                request_protocol,
-                                supplier_protocol,
+                            hooked_out_chunk = (
+                                await self._protocol_hooks.after_stream_chunk_conversion(
+                                    out_chunk,
+                                    request_protocol,
+                                    supplier_protocol,
+                                )
                             )
                             if hooked_out_chunk is None:
                                 hooked_out_chunk = out_chunk
@@ -1487,15 +1288,9 @@ class ProxyService:
                 model_per_request_price=model_mapping.per_request_price,
                 model_per_image_price=model_mapping.per_image_price,
                 model_tiered_pricing=model_mapping.tiered_pricing,
-                model_cache_billing_enabled=getattr(
-                    model_mapping, "cache_billing_enabled", None
-                ),
-                model_cached_input_price=getattr(
-                    model_mapping, "cached_input_price", None
-                ),
-                model_cached_output_price=getattr(
-                    model_mapping, "cached_output_price", None
-                ),
+                model_cache_billing_enabled=getattr(model_mapping, "cache_billing_enabled", None),
+                model_cached_input_price=getattr(model_mapping, "cached_input_price", None),
+                model_cached_output_price=getattr(model_mapping, "cached_output_price", None),
                 provider_billing_mode=provider_mapping.billing_mode
                 if provider_mapping
                 else None,
@@ -1514,19 +1309,13 @@ class ProxyService:
                 provider_output_price=provider_mapping.output_price
                 if provider_mapping
                 else None,
-                provider_cache_billing_enabled=getattr(
-                    provider_mapping, "cache_billing_enabled", None
-                )
+                provider_cache_billing_enabled=getattr(provider_mapping, "cache_billing_enabled", None)
                 if provider_mapping
                 else None,
-                provider_cached_input_price=getattr(
-                    provider_mapping, "cached_input_price", None
-                )
+                provider_cached_input_price=getattr(provider_mapping, "cached_input_price", None)
                 if provider_mapping
                 else None,
-                provider_cached_output_price=getattr(
-                    provider_mapping, "cached_output_price", None
-                )
+                provider_cached_output_price=getattr(provider_mapping, "cached_output_price", None)
                 if provider_mapping
                 else None,
             )
@@ -1644,39 +1433,17 @@ class ProxyService:
             def _make_error_sse(proto: str) -> bytes:
                 """Build an error SSE event for the empty-response case."""
                 if (proto or "").lower().startswith("anthropic"):
-                    error_payload = json.dumps(
-                        {
-                            "type": "error",
-                            "error": {
-                                "type": "overloaded_error",
-                                "message": "Upstream returned empty content (no text, no tool calls)",
-                            },
-                        },
-                        ensure_ascii=False,
-                    )
-                    stop_payload = json.dumps(
-                        {"type": "message_stop"}, ensure_ascii=False
-                    )
-                    return (
-                        f"event: error\ndata: {error_payload}\n\n"
-                        f"event: message_stop\ndata: {stop_payload}\n\n"
-                    ).encode()
+                    payload = json.dumps({
+                        "type": "error",
+                        "error": {"type": "empty_response", "message": "Upstream returned empty content (no text, no tool calls)"},
+                    }, ensure_ascii=False)
                 else:
-                    payload = json.dumps(
-                        {
-                            "error": {
-                                "type": "empty_response",
-                                "code": "EMPTY_UPSTREAM_RESPONSE",
-                                "message": "Upstream returned empty content (no text, no tool calls)",
-                            },
-                        },
-                        ensure_ascii=False,
-                    )
-                    return f"data: {payload}\n\ndata: [DONE]\n\n".encode()
+                    payload = json.dumps({
+                        "error": {"type": "empty_response", "code": "EMPTY_UPSTREAM_RESPONSE", "message": "Upstream returned empty content (no text, no tool calls)"},
+                    }, ensure_ascii=False)
+                return f"data: {payload}\n\ndata: [DONE]\n\n".encode()
 
             try:
-                first_token_timeout = get_settings().STREAM_FIRST_TOKEN_TIMEOUT
-                _first_token_deadline = time.monotonic() + first_token_timeout
                 usage_acc.feed(first_chunk)
                 record_stream_chunk(first_chunk)
                 if usage_acc.has_content:
@@ -1685,54 +1452,7 @@ class ProxyService:
                 else:
                     pre_content_buf.append(first_chunk)
 
-                while True:
-                    # If first content not yet seen, use a deadline-aware timeout
-                    if not content_seen:
-                        remaining = _first_token_deadline - time.monotonic()
-                        if remaining <= 0:
-                            timeout_secs = first_token_timeout
-                            logger.warning(
-                                "Stream first-content-token timeout (%ss): provider_id=%s, provider_name=%s",
-                                timeout_secs,
-                                final_provider.provider_id if final_provider else None,
-                                final_provider.provider_name
-                                if final_provider
-                                else None,
-                            )
-                            stream_error = f"first_token_timeout_{timeout_secs}s"
-                            for bc in pre_content_buf:
-                                yield bc
-                            pre_content_buf.clear()
-                            yield _make_error_sse(protocol)
-                            return
-                        try:
-                            chunk, _, _, _ = await asyncio.wait_for(
-                                anext(stream_gen), timeout=remaining
-                            )
-                        except asyncio.TimeoutError:
-                            timeout_secs = first_token_timeout
-                            logger.warning(
-                                "Stream first-content-token timeout (%ss): provider_id=%s, provider_name=%s",
-                                timeout_secs,
-                                final_provider.provider_id if final_provider else None,
-                                final_provider.provider_name
-                                if final_provider
-                                else None,
-                            )
-                            stream_error = f"first_token_timeout_{timeout_secs}s"
-                            for bc in pre_content_buf:
-                                yield bc
-                            pre_content_buf.clear()
-                            yield _make_error_sse(protocol)
-                            return
-                        except StopAsyncIteration:
-                            break
-                    else:
-                        try:
-                            chunk, _, _, _ = await anext(stream_gen)
-                        except StopAsyncIteration:
-                            break
-
+                async for chunk, _, _, _ in stream_gen:
                     usage_acc.feed(chunk)
                     record_stream_chunk(chunk)
                     if content_seen:
@@ -1744,11 +1464,8 @@ class ProxyService:
                             if len(_current_text) > _last_live_len:
                                 try:
                                     from app.db.redis import get_redis
-
                                     _redis = get_redis()
-                                    await _redis.setex(
-                                        f"live:content:{trace_id}", 300, _current_text
-                                    )
+                                    await _redis.setex(f"live:content:{trace_id}", 300, _current_text)
                                 except Exception:
                                     pass
                                 _last_live_len = len(_current_text)
@@ -1762,14 +1479,8 @@ class ProxyService:
                     else:
                         pre_content_buf.append(chunk)
 
-                # Stream fully consumed; if still no content, flush pre-content
-                # chunks first (contains message_start / input_tokens so the SDK
-                # can initialise its usage object), then send a protocol-correct
-                # error event so the client handles the failure gracefully.
+                # Stream fully consumed; if still no content, replace with error event
                 if not content_seen:
-                    for bc in pre_content_buf:
-                        yield bc
-                    pre_content_buf.clear()
                     yield _make_error_sse(protocol)
             except asyncio.CancelledError:
                 stream_error = "client_disconnected"
@@ -1829,15 +1540,9 @@ class ProxyService:
                     model_per_request_price=model_mapping.per_request_price,
                     model_per_image_price=model_mapping.per_image_price,
                     model_tiered_pricing=model_mapping.tiered_pricing,
-                    model_cache_billing_enabled=getattr(
-                        model_mapping, "cache_billing_enabled", None
-                    ),
-                    model_cached_input_price=getattr(
-                        model_mapping, "cached_input_price", None
-                    ),
-                    model_cached_output_price=getattr(
-                        model_mapping, "cached_output_price", None
-                    ),
+                    model_cache_billing_enabled=getattr(model_mapping, "cache_billing_enabled", None),
+                    model_cached_input_price=getattr(model_mapping, "cached_input_price", None),
+                    model_cached_output_price=getattr(model_mapping, "cached_output_price", None),
                     provider_billing_mode=provider_mapping.billing_mode
                     if provider_mapping
                     else None,
@@ -1856,29 +1561,19 @@ class ProxyService:
                     provider_output_price=provider_mapping.output_price
                     if provider_mapping
                     else None,
-                    provider_cache_billing_enabled=getattr(
-                        provider_mapping, "cache_billing_enabled", None
-                    )
+                    provider_cache_billing_enabled=getattr(provider_mapping, "cache_billing_enabled", None)
                     if provider_mapping
                     else None,
-                    provider_cached_input_price=getattr(
-                        provider_mapping, "cached_input_price", None
-                    )
+                    provider_cached_input_price=getattr(provider_mapping, "cached_input_price", None)
                     if provider_mapping
                     else None,
-                    provider_cached_output_price=getattr(
-                        provider_mapping, "cached_output_price", None
-                    )
+                    provider_cached_output_price=getattr(provider_mapping, "cached_output_price", None)
                     if provider_mapping
                     else None,
-                    provider_cache_creation_price=getattr(
-                        provider_mapping, "cache_creation_price", None
-                    )
+                    provider_cache_creation_price=getattr(provider_mapping, "cache_creation_price", None)
                     if provider_mapping
                     else None,
-                    model_cache_creation_price=getattr(
-                        model_mapping, "cache_creation_price", None
-                    ),
+                    model_cache_creation_price=getattr(model_mapping, "cache_creation_price", None),
                 )
                 # Extract cached tokens from stream usage details.
                 # OpenAI semantic: cached_tokens are PART OF input_tokens (split billing).
@@ -1889,12 +1584,8 @@ class ProxyService:
                 stream_cache_creation_tokens = None
                 if usage_details:
                     stream_cached_input_tokens = usage_details.get("cached_tokens")
-                    stream_cache_read_tokens = usage_details.get(
-                        "cache_read_input_tokens"
-                    )
-                    stream_cache_creation_tokens = usage_details.get(
-                        "cache_creation_input_tokens"
-                    )
+                    stream_cache_read_tokens = usage_details.get("cache_read_input_tokens")
+                    stream_cache_creation_tokens = usage_details.get("cache_creation_input_tokens")
                 cost = calculate_cost_from_billing(
                     billing=billing,
                     input_tokens=input_tokens,
@@ -1991,7 +1682,6 @@ class ProxyService:
                         # Clean up Redis live content
                         try:
                             from app.db.redis import get_redis
-
                             _redis = get_redis()
                             await _redis.delete(f"live:content:{trace_id}")
                         except Exception:
