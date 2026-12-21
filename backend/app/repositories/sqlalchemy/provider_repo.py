@@ -6,11 +6,12 @@ Provides concrete database operation implementation for Provider data.
 
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.time import ensure_utc, to_utc_naive, utc_now
-from app.db.models import ServiceProvider, ModelMappingProvider as ModelMappingProviderORM
+from app.db.models import ModelMappingProvider as ModelMappingProviderORM
+from app.db.models import RequestLog, ServiceProvider
 from app.domain.provider import Provider, ProviderCreate, ProviderUpdate
 from app.repositories.provider_repo import ProviderRepository
 
@@ -158,13 +159,19 @@ class SQLAlchemyProviderRepository(ProviderRepository):
     async def delete(self, id: int) -> bool:
         """Delete Provider"""
         result = await self.session.execute(
-            select(ServiceProvider).where(ServiceProvider.id == id)
+            select(ServiceProvider).where(ServiceProvider.id == id).with_for_update()
         )
         entity = result.scalar_one_or_none()
         
         if not entity:
             return False
         
+        # Preserve historical names and usage while releasing the nullable FK.
+        await self.session.execute(
+            update(RequestLog)
+            .where(RequestLog.provider_id == id)
+            .values(provider_id=None)
+        )
         await self.session.delete(entity)
         await self.session.commit()
         return True

@@ -7,6 +7,7 @@
 
 | 日期 | 类型 | 描述 | 详情 |
 |------|------|------|------|
+| 2026-12-22 | fix | 删除 Provider 时解除历史日志外键关联，保留日志并避免 500 | [详情](docs/changes/2026-12-22-provider-delete.md) |
 | 2026-04-14 | fix | 强制流式路径：SSE 中的 error event 正确透传为 502，触发重试而非返回破损 body | — |
 | 2026-04-13 | feat | 模型详情页支持复制模型，API Key 创建支持多选模型限制 | [详情](docs/changes/2026-04-13-copy-model-and-key-model-restriction.md) |
 | 2026-04-14 | feat | 非流式请求也强制走流式上游，支持实时输出预览 | [详情](docs/changes/2026-04-14-force-upstream-stream.md) |
