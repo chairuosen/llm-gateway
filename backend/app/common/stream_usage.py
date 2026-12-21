@@ -288,6 +288,9 @@ class StreamUsageAccumulator:
             # Chat Completions stream: choices[].delta.content
             delta = choice.get("delta")
             if isinstance(delta, dict):
+                reasoning = delta.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    self._thinking_parts.append(reasoning)
                 content = delta.get("content")
                 if isinstance(content, str) and content:
                     self._text_parts.append(content)

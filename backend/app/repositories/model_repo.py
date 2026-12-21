@@ -123,6 +123,10 @@ class ModelRepository(ABC):
         """Update Model-Provider Mapping"""
         pass
 
+    async def reorder_provider_mappings(self, priorities: dict[int, int]) -> bool:
+        """Update all priorities for one model atomically, or reject the set."""
+        raise NotImplementedError
+
     @abstractmethod
     async def bulk_update_provider_mappings(
         self,

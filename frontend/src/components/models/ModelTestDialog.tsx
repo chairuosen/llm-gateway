@@ -110,9 +110,12 @@ export function ModelTestDialog({
     : testMutation.isPending;
 
   useEffect(() => {
+    setSingleResult(null);
+    setSingleError(null);
+  }, [open, requestedModel, protocol, selectedProviderId]);
+
+  useEffect(() => {
     if (open) {
-      setSingleResult(null);
-      setSingleError(null);
       if (availableProtocols.length > 0) {
         if (!protocol || !availableProtocols.includes(protocol)) {
           setProtocol(availableProtocols[0]);

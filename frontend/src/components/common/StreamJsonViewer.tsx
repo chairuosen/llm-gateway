@@ -412,7 +412,4 @@ export function StreamJsonViewer({
   );
 }
 
-export const isStreamPayload = (value: unknown): boolean => {
-  if (typeof value !== 'string') return false;
-  return value.split(/\r?\n/).some((line) => /^\s*data:\s*/.test(line));
-};
+export { isStreamPayload } from "@/lib/conversationPreview";

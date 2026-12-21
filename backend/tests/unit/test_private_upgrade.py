@@ -61,3 +61,44 @@ async def test_preview_privacy_throttle_cleanup(monkeypatch):
     redis.setex.assert_awaited_once_with("live:content:on", 300, "preview")
     await preview.close()
     redis.delete.assert_awaited_once_with("live:content:on")
+
+
+def test_openai_reasoning_is_preview_content():
+    from app.common.stream_usage import StreamUsageAccumulator
+
+    usage = StreamUsageAccumulator("openai", "chat")
+    usage.feed(b'data: {"choices":[{"delta":{"reasoning_content":"plan"}}]}\n\n')
+    assert usage.has_content
+    usage.feed(b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n')
+    assert usage.current_output_text == "<thinking>\nplan\n</thinking>\n\nanswer"
+
+
+@pytest.mark.asyncio
+async def test_soft_breaker_fallback_and_recovery():
+    from app.rules.models import CandidateProvider
+    from app.services.provider_health import HealthOutcome, ProviderHealthTracker
+    from app.services.retry_handler import RetryHandler
+    from app.services.strategy import PriorityStrategy
+
+    now = 0
+    health = ProviderHealthTracker(min_samples=2, window_seconds=60, clock=lambda: now)
+    handler = RetryHandler(PriorityStrategy(), health)
+    providers = [CandidateProvider(provider_id=i, provider_mapping_id=i, priority=i,
+                                   provider_name=str(i), target_model="chat", api_key="fake",
+                                   protocol="openai", base_url="https://example.invalid")
+                 for i in (1, 2)]
+
+    async def order():
+        ordered = await handler.get_ordered_candidates(providers, "chat", input_tokens=1)
+        return [p.provider_id for p in ordered]
+
+    assert await order() == [1, 2]
+    await health.record(providers[0], HealthOutcome.FAILURE)
+    assert await order() == [1, 2]
+    await health.record(providers[0], HealthOutcome.FAILURE)
+    assert await order() == [2, 1]
+    for _ in range(2):
+        await health.record(providers[1], HealthOutcome.FAILURE)
+    assert sorted(await order()) == [1, 2]
+    now = 61
+    assert await order() == [1, 2]

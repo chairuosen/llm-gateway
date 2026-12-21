@@ -733,13 +733,10 @@ async def bulk_reorder_model_providers(
     service: ModelServiceDep,
 ):
     """Bulk update provider priorities for drag-and-drop reordering."""
-    for item in data.items:
-        try:
-            await service.update_provider_mapping(
-                item.id, ModelMappingProviderUpdate(priority=item.priority)
-            )
-        except AppError as error:
-            return JSONResponse(content=error.to_dict(), status_code=error.status_code)
+    try:
+        await service.reorder_provider_mappings([(item.id, item.priority) for item in data.items])
+    except AppError as error:
+        return JSONResponse(content=error.to_dict(), status_code=error.status_code)
     return {"ok": True, "updated": len(data.items)}
 
 

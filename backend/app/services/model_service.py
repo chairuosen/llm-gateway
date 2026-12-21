@@ -662,6 +662,13 @@ class ModelService:
         item.resolved_cache_creation_input_price = item.cache_creation_input_price
         return item
     
+    async def reorder_provider_mappings(self, items: list[tuple[int, int]]) -> None:
+        priorities = dict(items)
+        if len(priorities) != len(items) or not items:
+            raise ValidationError(message="Expected unique mapping IDs", code="invalid_order")
+        if not await self.model_repo.reorder_provider_mappings(priorities):
+            raise ConflictError(message="Provider mappings changed", code="stale_order")
+
     async def update_provider_mapping(
         self, id: int, data: ModelMappingProviderUpdate
     ) -> ModelMappingProviderResponse:

@@ -6,6 +6,7 @@
 'use client';
 
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { copyModelData, reorderProviders } from '@/lib/modelActions';
 import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
@@ -91,7 +92,6 @@ import {
   sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
-  arrayMove,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Copy as CopyIcon, GripVertical } from 'lucide-react';
@@ -214,13 +214,8 @@ function ModelDetailContent() {
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const oldIndex = orderedProviders.findIndex((p) => String(p.id) === String(active.id));
-    const newIndex = orderedProviders.findIndex((p) => String(p.id) === String(over.id));
-    if (oldIndex === -1 || newIndex === -1) return;
-    const reordered = arrayMove(orderedProviders, oldIndex, newIndex).map((p, i) => ({
-      ...p,
-      priority: i + 1,
-    }));
+    const reordered = reorderProviders(orderedProviders, active.id, over.id);
+    if (!reordered) return;
     setOrderedProviders(reordered);
     try {
       await bulkReorderProviders(reordered.map((p) => ({ id: p.id, priority: p.priority })));
@@ -352,50 +347,13 @@ function ModelDetailContent() {
     setCopying(true);
     try {
       const newName = copyName.trim();
-      await createModelMutation.mutateAsync({
-        requested_model: newName,
-        strategy: model.strategy,
-        model_type: model.model_type,
-        alias_target_model: model.alias_target_model,
-        latency_routing: model.latency_routing,
-        disable_thinking: model.disable_thinking,
-        is_active: model.is_active,
-        input_price: model.input_price,
-        output_price: model.output_price,
-        billing_mode: model.billing_mode,
-        per_request_price: model.per_request_price,
-        per_image_price: model.per_image_price,
-        tiered_pricing: model.tiered_pricing,
-        cache_billing_enabled: model.cache_billing_enabled,
-        cached_input_price: model.cached_input_price,
-        cached_output_price: model.cached_output_price,
-        cache_creation_input_price: model.cache_creation_input_price,
-      });
-      if (model.providers && model.providers.length > 0) {
-        for (const provider of model.providers) {
-          try {
-            await createMutation.mutateAsync({
-              requested_model: newName,
-              provider_id: provider.provider_id,
-              target_model_name: provider.target_model_name,
-              provider_rules: provider.provider_rules ?? undefined,
-              input_price: provider.input_price,
-              output_price: provider.output_price,
-              billing_mode: provider.billing_mode ?? 'token_flat',
-              per_request_price: provider.per_request_price,
-              per_image_price: provider.per_image_price,
-              tiered_pricing: provider.tiered_pricing,
-              cache_billing_enabled: provider.cache_billing_enabled,
-              cached_input_price: provider.cached_input_price,
-              cached_output_price: provider.cached_output_price,
-              cache_creation_input_price: provider.cache_creation_input_price,
-              priority: provider.priority,
-              weight: provider.weight,
-              is_active: provider.is_active,
-            });
-          } catch {
-            toast.error(t('detail.copyProviderFailed', { name: provider.provider_name }));
-          }
+      const copy = copyModelData(model, newName);
+      await createModelMutation.mutateAsync(copy.model);
+      for (const { name, data } of copy.providers) {
+        try {
+          await createMutation.mutateAsync(data);
+        } catch {
+          toast.error(t('detail.copyProviderFailed', { name }));
         }
       }
       setCopyDialogOpen(false);

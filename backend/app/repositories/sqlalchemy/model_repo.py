@@ -519,6 +519,20 @@ class SQLAlchemyModelRepository(ModelRepository):
         provider_protocol = entity.provider.protocol if entity.provider else None
         return self._provider_mapping_to_domain(entity, provider_name, provider_protocol)
 
+    async def reorder_provider_mappings(self, priorities: dict[int, int]) -> bool:
+        result = await self.session.execute(
+            select(ModelMappingProviderORM)
+            .where(ModelMappingProviderORM.id.in_(priorities))
+            .with_for_update()
+        )
+        rows = result.scalars().all()
+        if len(rows) != len(priorities) or len({row.requested_model for row in rows}) != 1:
+            return False
+        for row in rows:
+            row.priority = priorities[row.id]
+        await self.session.commit()
+        return True
+
     async def bulk_update_provider_mappings(
         self,
         provider_id: int,
