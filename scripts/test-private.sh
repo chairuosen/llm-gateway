@@ -9,4 +9,4 @@ cd "$(dirname "$0")/../backend"
   tests/integration/test_private_routes.py \
   tests/unit/test_private_upgrade.py
 cd ../frontend
-npm test -- src/lib/__tests__/privateModels.test.tsx src/lib/__tests__/privatePreview.test.ts
+npm test -- src/lib/__tests__/privateModels.test.tsx src/lib/__tests__/privatePreview.test.ts src/lib/__tests__/privateBackup.test.tsx

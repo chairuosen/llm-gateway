@@ -1,7 +1,11 @@
 {
   "backup": {
     "title": "全局配置备份",
-    "scope": "一个加密文件包含供应商、模型、映射和 API Key。请单独保管原 ENCRYPTION_KEY，恢复时必须使用相同的密钥。",
+    "scope": "加密的 .lgw 文件包含供应商、模型、映射和 API Key。",
+    "keyTitle": "下载前请单独保存 ENCRYPTION_KEY",
+    "keyLocation": "在服务器上打开当前运行网关的部署目录，找到与 docker-compose.yml 同级的 .env 文件（例如 llm-gateway-sync/.env）。",
+    "keyNotice": "将 ENCRYPTION_KEY 的值另存到密码管理器。备份文件不含这把密钥。换机恢复时必须使用原值，丢失后无法解密 .lgw 文件。",
+    "downloaded": "已发起下载。请确认已将原 ENCRYPTION_KEY 与备份文件分开保存。",
     "warning": "只允许恢复到没有配置和日志的空库。文件不包含环境变量、日志和已用额度。恢复后周期限额仍生效，已用额度从零开始。",
     "download": "下载备份",
     "restore": "从文件恢复",

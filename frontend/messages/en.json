@@ -1,7 +1,11 @@
 {
   "backup": {
     "title": "Configuration backup",
-    "scope": "One encrypted file includes providers, models, mappings and API keys. Store the original ENCRYPTION_KEY separately. Restore requires the same key.",
+    "scope": "The encrypted .lgw file includes providers, models, mappings and API keys.",
+    "keyTitle": "Save ENCRYPTION_KEY separately before downloading",
+    "keyLocation": "On the server, open the .env file next to docker-compose.yml in the active gateway deployment directory (for example, llm-gateway-sync/.env).",
+    "keyNotice": "Store the value of ENCRYPTION_KEY in a password manager. The backup excludes this key. You need the original value on a new server. If you lose it, you cannot decrypt the .lgw file.",
+    "downloaded": "Download started. Keep the original ENCRYPTION_KEY separate from the backup file.",
     "warning": "Restore requires an empty database without logs. Environment variables, logs and usage are excluded. Spending limits are retained and period usage starts at zero.",
     "download": "Download backup",
     "restore": "Restore file",

@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { Archive, Download, Upload } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import { useQueryClient } from '@tanstack/react-query';
@@ -12,6 +12,7 @@ const endpoint = '/api/admin/backup';
 
 export function ConfigBackup({ collapsed }: { collapsed: boolean }) {
   const t = useTranslations('backup');
+  const keyHint = useId();
   const query = useQueryClient();
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
@@ -35,6 +36,7 @@ export function ConfigBackup({ collapsed }: { collapsed: boolean }) {
         link.href = URL.createObjectURL(new Blob([token], { type: 'application/octet-stream' }));
         link.download = 'gateway-' + new Date().toISOString().replace(/[:.]/g, '-') + '.lgw';
         link.click();
+        setMessage(t('downloaded'));
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       }
     } catch (error) {
@@ -51,14 +53,19 @@ export function ConfigBackup({ collapsed }: { collapsed: boolean }) {
           <Archive className="h-5 w-5" />{!collapsed && t('title')}
         </Button>
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t('title')}</DialogTitle>
           <DialogDescription>{t('scope')}</DialogDescription>
         </DialogHeader>
         <p className="text-sm">{t('warning')}</p>
+        <div id={keyHint} role="note" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm [overflow-wrap:anywhere]">
+          <p className="font-semibold">{t('keyTitle')}</p>
+          <p>{t('keyLocation')}</p>
+          <p>{t('keyNotice')}</p>
+        </div>
         <div className="flex flex-wrap gap-3">
-          <Button disabled={busy} onClick={() => run()}><Download />{t('download')}</Button>
+          <Button aria-describedby={keyHint} disabled={busy} onClick={() => run()}><Download />{t('download')}</Button>
           <Button disabled={busy} variant="outline" onClick={() => input.current?.click()}>
             <Upload />{t('restore')}
           </Button>
