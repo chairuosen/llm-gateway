@@ -1,5 +1,7 @@
 # 非流式请求也强制走流式上游，支持实时输出预览
 
+> 已于 2026-04-21 [回退](2026-04-21-revert-forced-stream.md)。以下为历史方案。
+
 **日期**：2026-04-14
 **类型**：feat
 **影响范围**：`app/services/proxy_service.py`、新增 `app/common/stream_to_response.py`
