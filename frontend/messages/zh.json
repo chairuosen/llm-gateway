@@ -1,4 +1,15 @@
 {
+  "backup": {
+    "title": "全局配置备份",
+    "scope": "一个加密文件包含供应商、模型、映射和 API Key。请单独保管原 ENCRYPTION_KEY，恢复时必须使用相同的密钥。",
+    "warning": "只允许恢复到没有配置和日志的空库。文件不包含环境变量、日志和已用额度。恢复后周期限额仍生效，已用额度从零开始。",
+    "download": "下载备份",
+    "restore": "从文件恢复",
+    "confirm": "确认将 {name} 中的全部配置恢复到当前空库？这会启用文件中原本有效的 API Key。",
+    "invalid": "文件格式不正确或超过 16 MiB。",
+    "busy": "处理中…",
+    "success": "已恢复 {service_providers} 个供应商、{model_mappings} 个模型、{model_mapping_providers} 条映射和 {api_keys} 把 API Key。"
+  },
   "common": {
     "cancel": "取消",
     "save": "保存",

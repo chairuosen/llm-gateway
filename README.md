@@ -265,6 +265,12 @@ See [docs/api.md](docs/api.md) for complete API documentation.
 
 ---
 
+### Configuration backup
+
+Sign in as an administrator and choose **Configuration backup** in the sidebar to download an encrypted `.lgw` file. It includes provider credentials, models, aliases, routing, pricing and API keys with permissions, model restrictions and spending limits. Keep the original `ENCRYPTION_KEY` separately. It is required for recovery.
+
+Restore to an empty database with no configuration or logs using the same version and key. Keys active at export become active again. The file limit is 16 MiB. Administrator credentials are required and commercial mode is unsupported. Environment settings, Redis state, logs and spending history are excluded. Period usage restarts at zero. Use a database snapshot to preserve history.
+
 ## Configuration
 
 ### Environment Variables

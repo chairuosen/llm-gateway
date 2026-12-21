@@ -18,6 +18,7 @@ from fastapi.routing import APIRouter
 from fastapi.staticfiles import StaticFiles
 
 from app.api.admin import api_keys_router, logs_router, models_router, providers_router
+from app.api.admin.backup import router as backup_router
 from app.api.auth import router as auth_router
 from app.api.proxy import anthropic_router, jev_router, openai_router
 from app.common.admin_auth import is_admin_auth_enabled
@@ -270,6 +271,7 @@ api_router.include_router(auth_router)
 api_router.include_router(providers_router)
 api_router.include_router(models_router)
 api_router.include_router(api_keys_router)
+api_router.include_router(backup_router)
 api_router.include_router(logs_router)
 app.include_router(api_router)
 

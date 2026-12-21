@@ -7,6 +7,7 @@
 
 | 日期 | 类型 | 描述 | 详情 |
 |------|------|------|------|
+| 2026-12-22 | feat | 增加全局配置加密备份与空库恢复 | [详情](docs/changes/2026-12-22-config-backup.md) |
 | 2026-12-22 | chore | 合并上游 afa0e69，保留私有功能并验证旧库升级 | [详情](docs/changes/2026-12-22-upstream-sync.md) |
 | 2026-12-22 | chore | 在中英文 README 中记录局域网管理地址 | [详情](docs/changes/2026-12-22-lan-access.md) |
 | 2026-12-22 | fix | 删除 Provider 时解除历史日志外键关联，保留日志并避免 500 | [详情](docs/changes/2026-12-22-provider-delete.md) |

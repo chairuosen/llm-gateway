@@ -6,6 +6,7 @@
 'use client';
 
 import React from 'react';
+import { ConfigBackup } from './ConfigBackup';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -185,6 +186,7 @@ export function Sidebar() {
         })}
       </nav>
 
+      <ConfigBackup collapsed={collapsed} />
       {/* Footer Info */}
       <div className={cn('border-t border-border py-3', collapsed ? 'px-2' : 'px-4')}>
         <div

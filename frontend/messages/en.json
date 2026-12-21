@@ -1,4 +1,15 @@
 {
+  "backup": {
+    "title": "Configuration backup",
+    "scope": "One encrypted file includes providers, models, mappings and API keys. Store the original ENCRYPTION_KEY separately. Restore requires the same key.",
+    "warning": "Restore requires an empty database without logs. Environment variables, logs and usage are excluded. Spending limits are retained and period usage starts at zero.",
+    "download": "Download backup",
+    "restore": "Restore file",
+    "confirm": "Restore all configuration from {name} into this empty database? Previously active API keys will be active again.",
+    "invalid": "Invalid file or larger than 16 MiB.",
+    "busy": "Working…",
+    "success": "Restored {service_providers} providers, {model_mappings} models, {model_mapping_providers} mappings and {api_keys} API keys."
+  },
   "common": {
     "cancel": "Cancel",
     "save": "Save",
