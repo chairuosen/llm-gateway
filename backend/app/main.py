@@ -4,6 +4,7 @@ LLM Gateway Application Entry Point
 FastAPI application main entry, including router registration and application configuration.
 """
 
+import asyncio
 import logging
 import os
 import traceback
@@ -18,8 +19,10 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.admin import api_keys_router, logs_router, models_router, providers_router
 from app.api.auth import router as auth_router
-from app.api.proxy import anthropic_router, openai_router
+from app.api.proxy import anthropic_router, jev_router, openai_router
+from app.common.admin_auth import is_admin_auth_enabled
 from app.common.errors import AppError
+from app.common.mcp_auth import MCPAuthMiddleware
 from app.config import get_settings
 from app.db.redis import close_redis, init_redis
 from app.db.session import init_db
@@ -32,6 +35,17 @@ logger = logging.getLogger(__name__)
 # Initialize logging configuration
 setup_logging()
 
+# Build the MCP server/app once at import time when enabled. The streamable
+# HTTP app carries a session manager that must be run inside the app lifespan.
+_settings_boot = get_settings()
+mcp_app = None
+if _settings_boot.MCP_ENABLED:
+    from app.mcp.server import build_mcp_server
+
+    _mcp_server = build_mcp_server()
+    mcp_app = _mcp_server.streamable_http_app()
+    logger.info("MCP interface enabled at /mcp")
+
 
 # Application Lifecycle Management
 @asynccontextmanager
@@ -42,15 +56,64 @@ async def lifespan(app: FastAPI):
     Initialize database on startup, clean up resources on shutdown.
     """
     # Startup
+    from app.common.token_counter import warm_tokenizers
+    await asyncio.to_thread(warm_tokenizers)
     await init_db()
     settings = get_settings()
-    if settings.KV_STORE_TYPE == "redis":
+    if not is_admin_auth_enabled(settings.ADMIN_USERNAME, settings.ADMIN_PASSWORD):
+        if settings.ALLOW_UNAUTHENTICATED_ADMIN:
+            logger.warning(
+                "Admin authentication is disabled because ADMIN_USERNAME/ADMIN_PASSWORD are not set. "
+                "Admin APIs are currently accessible without authentication."
+            )
+        else:
+            logger.warning(
+                "Admin authentication credentials are not configured and "
+                "ALLOW_UNAUTHENTICATED_ADMIN=false; admin APIs will fail closed with 401."
+            )
+    if settings.KV_STORE_TYPE == "redis" or settings.PROXY_REDIS_RUNTIME:
         await init_redis()
+    if settings.COMMERCIAL_ENABLED:
+        if settings.DATABASE_TYPE != "postgresql":
+            raise RuntimeError("Commercial production mode requires PostgreSQL")
+        if not is_admin_auth_enabled(settings.ADMIN_USERNAME, settings.ADMIN_PASSWORD):
+            raise RuntimeError("Commercial mode requires administrator credentials")
+        from app.db.session import engine
+        from squirrel_commercial.core import check_version
+        await check_version(engine)
+        from app.services.commercial import write_journal
+        import uuid
+        probe = write_journal({"request_id": "probe-" + str(uuid.uuid4())}, probe=True)
+        probe.unlink()
+    runtime = None
+    if settings.PROXY_REDIS_RUNTIME:
+        from app.db.redis import get_redis
+        from app.db.session import AsyncSessionLocal, engine
+        from app.services.redis_runtime import RedisRuntime, install_sql_boundary
+
+        install_sql_boundary(engine)
+        runtime = RedisRuntime(get_redis(), AsyncSessionLocal)
+        await runtime.start()
     start_scheduler()
+
+    # Run the MCP session manager for the lifetime of the app when enabled.
+    if mcp_app is not None:
+        async with _mcp_server.session_manager.run():
+            yield
+            # Shutdown (inside MCP lifespan so it is torn down last)
+            if runtime is not None:
+                await runtime.stop()
+            shutdown_scheduler()
+            if settings.KV_STORE_TYPE == "redis" or settings.PROXY_REDIS_RUNTIME:
+                await close_redis()
+        return
+
     yield
     # Shutdown
+    if runtime is not None:
+        await runtime.stop()
     shutdown_scheduler()
-    if settings.KV_STORE_TYPE == "redis":
+    if settings.KV_STORE_TYPE == "redis" or settings.PROXY_REDIS_RUNTIME:
         await close_redis()
 
 
@@ -94,6 +157,12 @@ app.add_middleware(
 
 # Add Rate Limit Middleware (should be added after CORS)
 app.add_middleware(RateLimitMiddleware)
+if settings.COMMERCIAL_ENABLED:
+    from app.services.commercial import CommercialPrivacyMiddleware
+    app.add_middleware(CommercialPrivacyMiddleware)
+if settings.PROXY_REDIS_RUNTIME:
+    from app.services.redis_runtime import RuntimeBoundaryMiddleware
+    app.add_middleware(RuntimeBoundaryMiddleware)
 logger.info(f"Rate limiting enabled: {settings.RATE_LIMIT_ENABLED}")
 
 
@@ -111,6 +180,7 @@ async def app_error_handler(request: Request, exc: AppError):
     return JSONResponse(
         status_code=exc.status_code,
         content=exc.to_dict(include_details=include_details),
+        headers=getattr(exc, 'headers', None),
     )
 
 
@@ -186,8 +256,13 @@ async def root():
 
 
 # Register Proxy Routers
+if settings.COMMERCIAL_ENABLED:
+    from app.api.proxy.credits import router as credits_router
+    app.include_router(credits_router)
+
 app.include_router(openai_router)
 app.include_router(anthropic_router)
+app.include_router(jev_router)
 
 # Admin/Auth API (prefixed) — keep proxy endpoints (/v1/...) unchanged.
 api_router = APIRouter(prefix="/api")
@@ -197,6 +272,12 @@ api_router.include_router(models_router)
 api_router.include_router(api_keys_router)
 api_router.include_router(logs_router)
 app.include_router(api_router)
+
+# Mount the MCP interface (authenticated by MCPAuthMiddleware) at /mcp. Must be
+# mounted before the frontend StaticFiles catch-all so it is not swallowed by
+# the SPA fallback.
+if mcp_app is not None:
+    app.mount("/mcp", MCPAuthMiddleware(mcp_app), name="mcp")
 
 
 class FrontendStaticFiles(StaticFiles):
@@ -209,6 +290,8 @@ class FrontendStaticFiles(StaticFiles):
         if path == "api" or path.startswith("api/"):
             return response
         if path == "v1" or path.startswith("v1/"):
+            return response
+        if path == "mcp" or path.startswith("mcp/"):
             return response
 
         # Serve /foo as /foo.html (Next static export).

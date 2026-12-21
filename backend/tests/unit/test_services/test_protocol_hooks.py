@@ -17,7 +17,11 @@ class RecordingHooks(ProtocolConversionHooks):
         return {**body, "before": True}
 
     async def after_request_conversion(self, supplier_body, request_protocol, supplier_protocol):
-        return {**supplier_body, "after": True}
+        return {
+            **supplier_body,
+            "after": True,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+        }
 
     async def before_response_conversion(self, supplier_body, request_protocol, supplier_protocol):
         return {"wrapped": supplier_body}
@@ -27,6 +31,9 @@ class RecordingHooks(ProtocolConversionHooks):
 
 
 class StreamHooks(ProtocolConversionHooks):
+    async def after_request_conversion(self, supplier_body, request_protocol, supplier_protocol):
+        return {**supplier_body, "thinking": {"type": "enabled"}}
+
     async def before_stream_chunk_conversion(self, chunk, request_protocol, supplier_protocol):
         return chunk.replace(b"message_start", b"message_start_hooked")
 
@@ -65,6 +72,7 @@ async def test_protocol_hooks_apply_to_non_stream_flow():
         matching_rules=None,
         capabilities=None,
         is_active=True,
+        disable_thinking=True,
         created_at=now,
         updated_at=now,
     )
@@ -91,6 +99,7 @@ async def test_protocol_hooks_apply_to_non_stream_flow():
 
     async def forward(*, body: dict, **kwargs):
         assert body["after"] is True
+        assert body["thinking"] == {"type": "disabled"}
         return ProviderResponse(
             status_code=200,
             headers={"content-type": "application/json"},
@@ -125,13 +134,15 @@ async def test_protocol_hooks_apply_to_non_stream_flow():
                     api_key_name="k",
                     request_protocol="openai",
                     path="/v1/chat/completions",
+                    request_url="/v1/chat/completions",
                     method="POST",
                     headers={},
                     body={"model": "test-model", "messages": []},
                 )
 
     assert response.body == {"after_response": {"converted_response": True}}
-    service.log_repo.create.assert_awaited()
+    service.log_repo.create_initial.assert_awaited()
+    service.log_repo.update.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -206,6 +217,7 @@ async def test_protocol_hooks_apply_to_image_non_stream_flow():
                     api_key_name="k",
                     request_protocol="openai",
                     path="/v1/images/generations",
+                    request_url="/v1/images/generations",
                     method="POST",
                     headers={},
                     body={"model": "test-image-model", "prompt": "a cat"},
@@ -215,7 +227,8 @@ async def test_protocol_hooks_apply_to_image_non_stream_flow():
         "image_after_response": {"converted_image_response": True},
         "path": "/v1/images/generations",
     }
-    service.log_repo.create.assert_awaited()
+    service.log_repo.create_initial.assert_awaited()
+    service.log_repo.update.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -227,6 +240,7 @@ async def test_protocol_hooks_apply_to_stream_chunks():
         matching_rules=None,
         capabilities=None,
         is_active=True,
+        disable_thinking=True,
         created_at=now,
         updated_at=now,
     )
@@ -252,6 +266,8 @@ async def test_protocol_hooks_apply_to_stream_chunks():
     )  # type: ignore[method-assign]
 
     def forward_stream(**kwargs):
+        assert kwargs["body"]["thinking"] == {"type": "disabled"}
+
         async def gen():
             response = ProviderResponse(status_code=200, headers={})
             yield b'data: {"type":"message_start"}\n\n', response
@@ -286,6 +302,7 @@ async def test_protocol_hooks_apply_to_stream_chunks():
                     api_key_name="k",
                     request_protocol="openai",
                     path="/v1/chat/completions",
+                    request_url="/v1/chat/completions",
                     method="POST",
                     headers={},
                     body={"model": "test-model", "stream": True, "messages": []},
@@ -298,7 +315,373 @@ async def test_protocol_hooks_apply_to_stream_chunks():
         chunks.append(chunk)
 
     assert chunks == [b'data: {"choices":[{"delta":{"content":"hi!"}}]}\n\n']
-    service.log_repo.create.assert_awaited()
+    service.log_repo.create_initial.assert_awaited()
+    service.log_repo.update.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stream_upstream_failure_after_first_chunk_is_logged_as_failure():
+    now = utc_now()
+    model_mapping = ModelMapping(
+        requested_model="test-model",
+        strategy="round_robin",
+        matching_rules=None,
+        capabilities=None,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    candidate = CandidateProvider(
+        provider_id=1,
+        provider_name="p-openai",
+        base_url="https://example.com",
+        protocol="openai",
+        api_key="sk-test",
+        target_model="gpt-4o",
+        priority=0,
+        weight=1,
+    )
+
+    service = ProxyService(
+        model_repo=AsyncMock(),
+        provider_repo=AsyncMock(),
+        log_repo=AsyncMock(),
+        protocol_hooks=ProtocolConversionHooks(),
+    )
+    service._resolve_candidates = AsyncMock(
+        return_value=(model_mapping, [candidate], 0, "openai", {})
+    )  # type: ignore[method-assign]
+
+    def forward_stream(**kwargs):
+        async def gen():
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n', ProviderResponse(
+                status_code=200,
+                headers={},
+            )
+            yield b"", ProviderResponse(
+                status_code=504,
+                error="Request timeout: no stream response",
+            )
+
+        return gen()
+
+    fake_client = AsyncMock()
+    fake_client.forward_stream = forward_stream
+
+    with patch(
+        "app.services.proxy_service.convert_request_for_supplier",
+        return_value=("/v1/chat/completions", {"converted": True}),
+    ):
+        with patch(
+            "app.services.proxy_service.get_provider_client",
+            return_value=fake_client,
+        ):
+            initial_response, stream_gen, _ = await service.process_request_stream(
+                api_key_id=1,
+                api_key_name="k",
+                request_protocol="openai",
+                path="/v1/chat/completions",
+                request_url="/v1/chat/completions",
+                method="POST",
+                headers={},
+                body={"model": "test-model", "stream": True, "messages": []},
+            )
+
+    chunks = []
+    async for chunk in stream_gen:
+        chunks.append(chunk)
+
+    assert initial_response.status_code == 504
+    assert "Request timeout" in (initial_response.error or "")
+    assert chunks[0] == b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    assert any(b'"error"' in chunk for chunk in chunks)
+    service.log_repo.create_initial.assert_awaited()
+    service.log_repo.update.assert_awaited()
+    log_data = service.log_repo.update.await_args.args[1]
+    assert log_data.response_status == 504
+    assert "Request timeout" in (log_data.error_info or "")
+
+
+@pytest.mark.asyncio
+async def test_stream_first_event_timeout_fails_over_to_next_provider():
+    class RetrySettings:
+        RETRY_MAX_ATTEMPTS = 1
+        RETRY_DELAY_MS = 0
+
+    now = utc_now()
+    model_mapping = ModelMapping(
+        requested_model="test-model",
+        strategy="priority",
+        matching_rules=None,
+        capabilities=None,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    first_candidate = CandidateProvider(
+        provider_id=1,
+        provider_name="p-timeout",
+        base_url="https://first.example.com",
+        protocol="openai",
+        api_key="sk-timeout",
+        target_model="timeout-model",
+        priority=0,
+        weight=1,
+    )
+    second_candidate = CandidateProvider(
+        provider_id=2,
+        provider_name="p-ok",
+        base_url="https://second.example.com",
+        protocol="openai",
+        api_key="sk-ok",
+        target_model="ok-model",
+        priority=1,
+        weight=1,
+    )
+
+    service = ProxyService(
+        model_repo=AsyncMock(),
+        provider_repo=AsyncMock(),
+        log_repo=AsyncMock(),
+        protocol_hooks=ProtocolConversionHooks(),
+    )
+    service._resolve_candidates = AsyncMock(
+        return_value=(
+            model_mapping,
+            [first_candidate, second_candidate],
+            0,
+            "openai",
+            {},
+        )
+    )  # type: ignore[method-assign]
+
+    called_models: list[str] = []
+
+    def forward_stream(**kwargs):
+        target_model = kwargs["target_model"]
+        called_models.append(target_model)
+
+        async def gen():
+            if target_model == "timeout-model":
+                yield b"", ProviderResponse(
+                    status_code=504,
+                    error="Request timeout: first event",
+                )
+                return
+            yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', ProviderResponse(
+                status_code=200,
+                headers={},
+            )
+
+        return gen()
+
+    fake_client = AsyncMock()
+    fake_client.forward_stream = forward_stream
+
+    with patch(
+        "app.services.retry_handler.get_settings",
+        return_value=RetrySettings(),
+    ):
+        with patch(
+            "app.services.proxy_service.convert_request_for_supplier",
+            return_value=("/v1/chat/completions", {"converted": True}),
+        ):
+            with patch(
+                "app.services.proxy_service.get_provider_client",
+                return_value=fake_client,
+            ):
+                initial_response, stream_gen, metadata = await service.process_request_stream(
+                    api_key_id=1,
+                    api_key_name="k",
+                    request_protocol="openai",
+                    path="/v1/chat/completions",
+                    request_url="/v1/chat/completions",
+                    method="POST",
+                    headers={},
+                    body={"model": "test-model", "stream": True, "messages": []},
+                )
+
+    chunks = []
+    async for chunk in stream_gen:
+        chunks.append(chunk)
+
+    assert called_models == ["timeout-model", "ok-model"]
+    assert initial_response.status_code == 200
+    assert metadata["retry_count"] == 1
+    assert metadata["provider_name"] == "p-ok"
+    assert chunks == [b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n']
+    assert service.log_repo.create.await_count == 1  # only the failed attempt
+    assert service.log_repo.create_initial.await_count == 1
+    assert service.log_repo.update.await_count == 1
+    failure_log = service.log_repo.create.await_args_list[0].args[0]
+    final_log = service.log_repo.update.await_args_list[0].args[1]
+    assert failure_log.provider_name == "p-timeout"
+    assert failure_log.response_status == 504
+    assert final_log.provider_name == "p-ok"
+    assert final_log.response_status == 200
+
+
+@pytest.mark.asyncio
+async def test_convert_request_receives_candidate_protocol_not_resolved_implementation():
+    """Test that convert_request_for_supplier receives candidate.protocol (frontend) not the resolved implementation.
+
+    This is a regression test: previously the code passed supplier_protocol (the resolved
+    implementation protocol) instead of candidate.protocol (the actual frontend protocol).
+    For providers like deepseek that have a frontend protocol different from their
+    implementation protocol, this matters because deepseek-specific normalization
+    only triggers when the frontend protocol is detected.
+    """
+    now = utc_now()
+    model_mapping = ModelMapping(
+        requested_model="test-model",
+        strategy="round_robin",
+        matching_rules=None,
+        capabilities=None,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    candidate = CandidateProvider(
+        provider_id=1,
+        provider_name="p-deepseek",
+        base_url="https://api.deepseek.com",
+        protocol="deepseek",
+        api_key="sk-test",
+        target_model="deepseek-chat",
+        priority=0,
+        weight=1,
+    )
+
+    service = ProxyService(
+        model_repo=AsyncMock(),
+        provider_repo=AsyncMock(),
+        log_repo=AsyncMock(),
+        protocol_hooks=ProtocolConversionHooks(),
+    )
+    service._resolve_candidates = AsyncMock(
+        return_value=(model_mapping, [candidate], 0, "openai", {})
+    )
+
+    captured_kwargs: dict = {}
+
+    def fake_convert_request_for_supplier(*, body, supplier_protocol, **kwargs):
+        captured_kwargs["supplier_protocol"] = supplier_protocol
+        captured_kwargs["body"] = body
+        return "/v1/chat/completions", {"converted": True}
+
+    fake_client = AsyncMock()
+    fake_client.forward = AsyncMock(
+        return_value=ProviderResponse(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body={"response": "ok"},
+        )
+    )
+
+    with patch(
+        "app.services.proxy_service.convert_request_for_supplier",
+        side_effect=fake_convert_request_for_supplier,
+    ):
+        with patch(
+            "app.services.proxy_service.get_provider_client",
+            return_value=fake_client,
+        ):
+            await service.process_request(
+                api_key_id=1,
+                api_key_name="k",
+                request_protocol="openai",
+                path="/v1/chat/completions",
+                request_url="/v1/chat/completions",
+                method="POST",
+                headers={},
+                body={"model": "test-model", "messages": []},
+            )
+
+    assert (
+        captured_kwargs["supplier_protocol"] == "deepseek"
+    ), f"Expected candidate.protocol='deepseek', got '{captured_kwargs['supplier_protocol']}'"
+
+
+@pytest.mark.asyncio
+async def test_stream_convert_request_receives_candidate_protocol_not_resolved_implementation():
+    """Test that stream flow also passes candidate.protocol to convert_request_for_supplier."""
+    now = utc_now()
+    model_mapping = ModelMapping(
+        requested_model="test-model",
+        strategy="round_robin",
+        matching_rules=None,
+        capabilities=None,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    candidate = CandidateProvider(
+        provider_id=1,
+        provider_name="p-deepseek",
+        base_url="https://api.deepseek.com",
+        protocol="deepseek",
+        api_key="sk-test",
+        target_model="deepseek-chat",
+        priority=0,
+        weight=1,
+    )
+
+    service = ProxyService(
+        model_repo=AsyncMock(),
+        provider_repo=AsyncMock(),
+        log_repo=AsyncMock(),
+        protocol_hooks=ProtocolConversionHooks(),
+    )
+    service._resolve_candidates = AsyncMock(
+        return_value=(model_mapping, [candidate], 0, "openai", {})
+    )
+
+    captured_kwargs: dict = {}
+
+    def fake_convert_request_for_supplier(*, body, supplier_protocol, **kwargs):
+        captured_kwargs["supplier_protocol"] = supplier_protocol
+        return "/v1/chat/completions", {"converted": True}
+
+    def forward_stream(**kwargs):
+        async def gen():
+            response = ProviderResponse(status_code=200, headers={})
+            yield b'data: {"type":"message_start"}\n\n', response
+
+        return gen()
+
+    fake_client = AsyncMock()
+    fake_client.forward_stream = forward_stream
+
+    async def fake_convert_stream_for_user(*, upstream, **kwargs):
+        async for chunk in upstream:
+            yield chunk
+
+    with patch(
+        "app.services.proxy_service.convert_request_for_supplier",
+        side_effect=fake_convert_request_for_supplier,
+    ):
+        with patch(
+            "app.services.proxy_service.convert_stream_for_user",
+            side_effect=fake_convert_stream_for_user,
+        ):
+            with patch(
+                "app.services.proxy_service.get_provider_client",
+                return_value=fake_client,
+            ):
+                await service.process_request_stream(
+                    api_key_id=1,
+                    api_key_name="k",
+                    request_protocol="openai",
+                    path="/v1/chat/completions",
+                    request_url="/v1/chat/completions",
+                    method="POST",
+                    headers={},
+                    body={"model": "test-model", "stream": True, "messages": []},
+                )
+
+    assert (
+        captured_kwargs["supplier_protocol"] == "deepseek"
+    ), f"Expected candidate.protocol='deepseek', got '{captured_kwargs['supplier_protocol']}'"
 
 
 def _create_kv_model(value: str) -> KeyValueModel:
@@ -689,6 +1072,44 @@ async def test_cache_tool_call_extra_content_from_non_stream_response():
 
 
 @pytest.mark.asyncio
+async def test_cache_non_stream_response_handles_null_tool_calls():
+    """OpenAI-compatible providers may return tool_calls: null."""
+    mock_kv_repo = AsyncMock()
+    hooks = ProtocolConversionHooks(kv_repo=mock_kv_repo)
+
+    supplier_body = {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Hello",
+                    "reasoning_content": "Thinking",
+                    "tool_calls": None,
+                },
+            }
+        ],
+        "usage": {
+            "completion_tokens": 202,
+            "prompt_tokens": 252,
+            "total_tokens": 454,
+            "completion_tokens_details": {"reasoning_tokens": 151},
+            "prompt_tokens_details": {"cached_tokens": 192},
+        },
+    }
+
+    result = await hooks.before_response_conversion(
+        supplier_body=supplier_body,
+        request_protocol="openai",
+        supplier_protocol="openai",
+    )
+
+    mock_kv_repo.set.assert_not_called()
+    assert result == supplier_body
+
+
+@pytest.mark.asyncio
 async def test_cache_tool_call_extra_content_from_non_stream_response_multiple_tool_calls():
     """Test that extra_content is cached for multiple tool_calls with extra_content."""
     mock_kv_repo = AsyncMock()
@@ -785,6 +1206,33 @@ async def test_cache_non_stream_response_skipped_for_non_dict_body():
 
     mock_kv_repo.set.assert_not_called()
     assert result == supplier_body
+
+
+@pytest.mark.asyncio
+async def test_inject_cached_content_handles_null_tool_calls():
+    """Requests with tool_calls: null should pass through cache injection."""
+    mock_kv_repo = AsyncMock()
+    hooks = ProtocolConversionHooks(kv_repo=mock_kv_repo)
+
+    body = {
+        "model": "mimo-v2.5-pro",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Hello",
+                "tool_calls": None,
+            }
+        ],
+    }
+
+    result = await hooks.before_request_conversion(
+        body=body,
+        request_protocol="openai",
+        supplier_protocol="openai",
+    )
+
+    mock_kv_repo.get.assert_not_called()
+    assert result == body
 
 
 @pytest.mark.asyncio

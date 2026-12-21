@@ -5,8 +5,8 @@
 
 'use client';
 
-import React, { useEffect } from 'react';
-import { useForm, Controller, useFieldArray } from 'react-hook-form';
+import React, { useEffect, useState } from 'react';
+import { useForm, Controller, useFieldArray, useWatch } from 'react-hook-form';
 import { useTranslations } from 'next-intl';
 import {
   Dialog,
@@ -20,6 +20,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Card } from '@/components/ui/card';
+import { AdvancedSection } from '@/components/ui/advanced-section';
 import {
   Select,
   SelectContent,
@@ -31,6 +32,7 @@ import {
   ModelMapping,
   ModelMappingCreate,
   ModelMappingUpdate,
+  ModelAliasTarget,
   ModelType,
   SelectionStrategy
 } from '@/types';
@@ -45,6 +47,11 @@ interface ModelFormProps {
   onOpenChange: (open: boolean) => void;
   /** Model data for edit mode */
   model?: ModelMapping | null;
+  /** Existing non-alias models that can be selected as alias targets */
+  aliasTargets?: ModelAliasTarget[];
+  aliasTargetsLoading?: boolean;
+  aliasTargetsError?: boolean;
+  onRetryAliasTargets?: () => void;
   /** Submit callback */
   onSubmit: (data: ModelMappingCreate | ModelMappingUpdate) => void;
   /** Loading state */
@@ -56,15 +63,25 @@ interface FormData {
   requested_model: string;
   strategy: SelectionStrategy;
   model_type: ModelType;
+  alias_target_model: string;
   is_active: boolean;
+  disable_thinking: boolean;
+  latency_routing_enabled: boolean;
+  ttft_threshold_ms: string;
+  latency_min_samples: string;
+  latency_breach_count: string;
+  latency_penalty_weight_percent: string;
+  latency_cooldown_seconds: string;
+  latency_recovery_count: string;
   billing_mode: BillingMode;
   input_price: string;
   output_price: string;
   per_request_price: string;
   per_image_price: string;
-  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cached_output_price: string }>;
+  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cache_creation_input_price: string; cached_output_price: string }>;
   cache_billing_enabled: boolean;
   cached_input_price: string;
+  cache_creation_input_price: string;
   cached_output_price: string;
 }
 
@@ -75,6 +92,10 @@ export function ModelForm({
   open,
   onOpenChange,
   model,
+  aliasTargets = [],
+  aliasTargetsLoading = false,
+  aliasTargetsError = false,
+  onRetryAliasTargets,
   onSubmit,
   loading = false,
 }: ModelFormProps) {
@@ -90,7 +111,6 @@ export function ModelForm({
     handleSubmit,
     reset,
     setValue,
-    watch,
     control,
     formState: { errors },
   } = useForm<FormData>({
@@ -98,15 +118,25 @@ export function ModelForm({
       requested_model: '',
       strategy: 'round_robin',
       model_type: 'chat',
+      alias_target_model: '',
       is_active: true,
+      disable_thinking: false,
+      latency_routing_enabled: false,
+      ttft_threshold_ms: '3000',
+      latency_min_samples: '10',
+      latency_breach_count: '3',
+      latency_penalty_weight_percent: '30',
+      latency_cooldown_seconds: '60',
+      latency_recovery_count: '3',
       billing_mode: 'token_flat' as BillingMode,
       input_price: '',
       output_price: '',
       per_request_price: '',
       per_image_price: '',
-      tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cached_output_price: '' }],
+      tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cache_creation_input_price: '', cached_output_price: '' }],
       cache_billing_enabled: false,
       cached_input_price: '',
+      cache_creation_input_price: '',
       cached_output_price: '',
     },
   });
@@ -116,18 +146,41 @@ export function ModelForm({
     name: 'tiers',
   });
 
-  const isActive = watch('is_active');
-  const modelType = watch('model_type');
-  const strategy = watch('strategy');
-  const billingMode = watch('billing_mode');
-  const cacheBillingEnabled = watch('cache_billing_enabled');
-  const supportsBilling = modelType === 'chat' || modelType === 'embedding' || modelType === 'images';
+  const isActive = useWatch({ control, name: 'is_active' });
+  const disableThinking = useWatch({ control, name: 'disable_thinking' });
+  const latencyRoutingEnabled = useWatch({ control, name: 'latency_routing_enabled' });
+  const modelType = useWatch({ control, name: 'model_type' });
+  const isAlias = modelType === 'alias';
+  // Jev has no reasoning/thinking control; forcing one makes every request fail.
+  const supportsDisableThinking = modelType !== 'jev';
+  const strategy = useWatch({ control, name: 'strategy' });
+  const billingMode = useWatch({ control, name: 'billing_mode' });
+  const cacheBillingEnabled = useWatch({ control, name: 'cache_billing_enabled' });
+  const supportsBilling =
+    modelType === 'chat' ||
+    modelType === 'embedding' ||
+    modelType === 'images' ||
+    modelType === 'jev';
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setAdvancedOpen(false);
+    }
+    onOpenChange(nextOpen);
+  };
 
   useEffect(() => {
     if (!supportsBilling && strategy === 'cost_first') {
       setValue('strategy', 'round_robin');
     }
   }, [supportsBilling, strategy, setValue]);
+
+  useEffect(() => {
+    if (!supportsDisableThinking && disableThinking) {
+      setValue('disable_thinking', false);
+    }
+  }, [supportsDisableThinking, disableThinking, setValue]);
 
   // Fill form data in edit mode
   useEffect(() => {
@@ -137,7 +190,16 @@ export function ModelForm({
         requested_model: model.requested_model,
         strategy: model.strategy,
         model_type: model.model_type ?? 'chat',
+        alias_target_model: model.alias_target_model ?? '',
         is_active: model.is_active,
+        disable_thinking: model.disable_thinking ?? false,
+        latency_routing_enabled: model.latency_routing?.enabled ?? false,
+        ttft_threshold_ms: String(model.latency_routing?.ttft_threshold_ms ?? 3000),
+        latency_min_samples: String(model.latency_routing?.min_samples ?? 10),
+        latency_breach_count: String(model.latency_routing?.breach_count ?? 3),
+        latency_penalty_weight_percent: String(model.latency_routing?.penalty_weight_percent ?? 30),
+        latency_cooldown_seconds: String(model.latency_routing?.cooldown_seconds ?? 60),
+        latency_recovery_count: String(model.latency_routing?.recovery_count ?? 3),
         billing_mode: mode,
         input_price:
           model.input_price === null || model.input_price === undefined
@@ -157,6 +219,7 @@ export function ModelForm({
             : String(model.per_image_price),
         cache_billing_enabled: !!model.cache_billing_enabled,
         cached_input_price: model.cached_input_price === null || model.cached_input_price === undefined ? '' : String(model.cached_input_price),
+        cache_creation_input_price: model.cache_creation_input_price === null || model.cache_creation_input_price === undefined ? '' : String(model.cache_creation_input_price),
         cached_output_price: model.cached_output_price === null || model.cached_output_price === undefined ? '' : String(model.cached_output_price),
         tiers:
           model.tiered_pricing && model.tiered_pricing.length > 0
@@ -168,24 +231,35 @@ export function ModelForm({
                 input_price: String(t.input_price),
                 output_price: String(t.output_price),
                 cached_input_price: t.cached_input_price === null || t.cached_input_price === undefined ? '' : String(t.cached_input_price),
+                cache_creation_input_price: t.cache_creation_input_price === null || t.cache_creation_input_price === undefined ? '' : String(t.cache_creation_input_price),
                 cached_output_price: t.cached_output_price === null || t.cached_output_price === undefined ? '' : String(t.cached_output_price),
               }))
-            : [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cached_output_price: '' }],
+            : [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cache_creation_input_price: '', cached_output_price: '' }],
       });
     } else {
       reset({
         requested_model: '',
         strategy: 'round_robin',
         model_type: 'chat',
+        alias_target_model: '',
         is_active: true,
+        disable_thinking: false,
+        latency_routing_enabled: false,
+        ttft_threshold_ms: '3000',
+        latency_min_samples: '10',
+        latency_breach_count: '3',
+        latency_penalty_weight_percent: '30',
+        latency_cooldown_seconds: '60',
+        latency_recovery_count: '3',
         billing_mode: 'token_flat' as BillingMode,
         input_price: '',
         output_price: '',
         per_request_price: '',
         per_image_price: '',
-        tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cached_output_price: '' }],
+        tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cache_creation_input_price: '', cached_output_price: '' }],
         cache_billing_enabled: false,
         cached_input_price: '',
+        cache_creation_input_price: '',
         cached_output_price: '',
       });
     }
@@ -193,6 +267,19 @@ export function ModelForm({
 
   // Submit form
   const onFormSubmit = (data: FormData) => {
+    if (data.model_type === 'alias') {
+      const submitData: ModelMappingCreate | ModelMappingUpdate = {
+        model_type: 'alias',
+        alias_target_model: data.alias_target_model,
+      };
+      if (!isEdit) {
+        (submitData as ModelMappingCreate).requested_model = data.requested_model;
+      }
+      setAdvancedOpen(false);
+      onSubmit(submitData);
+      return;
+    }
+
     const resolvedStrategy = supportsBilling
       ? data.strategy
       : data.strategy === 'cost_first'
@@ -201,7 +288,18 @@ export function ModelForm({
     const submitData: ModelMappingCreate | ModelMappingUpdate = {
       strategy: resolvedStrategy,
       model_type: data.model_type,
+      alias_target_model: null,
       is_active: data.is_active,
+      disable_thinking: data.disable_thinking,
+      latency_routing: {
+        enabled: data.latency_routing_enabled,
+        ttft_threshold_ms: Number(data.ttft_threshold_ms),
+        min_samples: Number(data.latency_min_samples),
+        breach_count: Number(data.latency_breach_count),
+        penalty_weight_percent: Number(data.latency_penalty_weight_percent),
+        cooldown_seconds: Number(data.latency_cooldown_seconds),
+        recovery_count: Number(data.latency_recovery_count),
+      },
     };
 
     // requested_model required on creation
@@ -226,6 +324,7 @@ export function ModelForm({
         submitData.tiered_pricing = null;
         submitData.cache_billing_enabled = null;
         submitData.cached_input_price = null;
+        submitData.cache_creation_input_price = null;
         submitData.cached_output_price = null;
       } else if (billingMode === 'per_image') {
         const perImg = data.per_image_price.trim();
@@ -236,6 +335,7 @@ export function ModelForm({
         submitData.tiered_pricing = null;
         submitData.cache_billing_enabled = null;
         submitData.cached_input_price = null;
+        submitData.cache_creation_input_price = null;
         submitData.cached_output_price = null;
       } else if (billingMode === 'token_tiered') {
         submitData.tiered_pricing = (data.tiers || []).map((t) => {
@@ -245,6 +345,7 @@ export function ModelForm({
             input_price: Number(t.input_price || '0'),
             output_price: Number(t.output_price || '0'),
             cached_input_price: data.cache_billing_enabled && t.cached_input_price.trim() ? Number(t.cached_input_price) : undefined,
+            cache_creation_input_price: data.cache_billing_enabled && t.cache_creation_input_price.trim() ? Number(t.cache_creation_input_price) : undefined,
             cached_output_price: data.cache_billing_enabled && t.cached_output_price.trim() ? Number(t.cached_output_price) : undefined,
           };
         });
@@ -254,6 +355,7 @@ export function ModelForm({
         submitData.output_price = null;
         submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
         submitData.cached_input_price = null;
+        submitData.cache_creation_input_price = null;
         submitData.cached_output_price = null;
       } else {
         // token_flat
@@ -266,6 +368,7 @@ export function ModelForm({
         submitData.tiered_pricing = null;
         submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
         submitData.cached_input_price = data.cache_billing_enabled && data.cached_input_price.trim() ? Number(data.cached_input_price) : null;
+        submitData.cache_creation_input_price = data.cache_billing_enabled && data.cache_creation_input_price.trim() ? Number(data.cache_creation_input_price) : null;
         submitData.cached_output_price = data.cache_billing_enabled && data.cached_output_price.trim() ? Number(data.cached_output_price) : null;
       }
     } else {
@@ -277,14 +380,16 @@ export function ModelForm({
       submitData.tiered_pricing = null;
       submitData.cache_billing_enabled = null;
       submitData.cached_input_price = null;
+      submitData.cache_creation_input_price = null;
       submitData.cached_output_price = null;
     }
 
+    setAdvancedOpen(false);
     onSubmit(submitData);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-[800px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
@@ -342,11 +447,77 @@ export function ModelForm({
                     <SelectItem value="transcription">{t('filters.transcription')}</SelectItem>
                     <SelectItem value="embedding">{t('filters.embedding')}</SelectItem>
                     <SelectItem value="images">{t('filters.images')}</SelectItem>
+                    <SelectItem value="alias">{t('filters.alias')}</SelectItem>
+                    <SelectItem value="jev">{t('filters.jev')}</SelectItem>
                   </SelectContent>
                 </Select>
               )}
             />
           </div>
+
+          {isAlias && (
+            <div className="space-y-2">
+              <Label htmlFor="alias_target_model">
+                {t('form.aliasTargetLabel')} <span className="text-destructive">*</span>
+              </Label>
+              <Controller
+                name="alias_target_model"
+                control={control}
+                rules={{ required: t('form.aliasTargetRequired') }}
+                render={({ field }) => (
+                  <Select
+                    value={field.value}
+                    onValueChange={field.onChange}
+                    disabled={aliasTargetsLoading || aliasTargetsError}
+                  >
+                    <SelectTrigger
+                      id="alias_target_model"
+                      aria-invalid={!!errors.alias_target_model}
+                      aria-describedby={
+                        errors.alias_target_model ? 'alias_target_model-error' : undefined
+                      }
+                    >
+                      <SelectValue placeholder={t('form.aliasTargetPlaceholder')} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {aliasTargets.map((target) => (
+                        <SelectItem key={target.requested_model} value={target.requested_model}>
+                          {target.requested_model}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+              {errors.alias_target_model && (
+                <p id="alias_target_model-error" className="text-sm text-destructive">
+                  {errors.alias_target_model.message}
+                </p>
+              )}
+              {aliasTargetsLoading && (
+                <p className="text-sm text-muted-foreground">
+                  {t('form.aliasTargetLoading')}
+                </p>
+              )}
+              {aliasTargetsError && (
+                <div className="flex items-center gap-2 text-sm text-destructive">
+                  <span>{t('form.aliasTargetLoadError')}</span>
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="sm"
+                    className="h-auto p-0"
+                    onClick={onRetryAliasTargets}
+                  >
+                    {tCommon('retry')}
+                  </Button>
+                </div>
+              )}
+              {!aliasTargetsLoading && !aliasTargetsError && aliasTargets.length === 0 && (
+                <p className="text-sm text-muted-foreground">{t('form.aliasTargetEmpty')}</p>
+              )}
+            </div>
+          )}
 
           {/* Billing / Pricing */}
           {supportsBilling && (
@@ -367,7 +538,7 @@ export function ModelForm({
           )}
 
           {/* Strategy */}
-          <div className="space-y-3">
+          {!isAlias && <div className="space-y-3">
             <Label>{t('form.selectionStrategy')}</Label>
             <Controller
               name="strategy"
@@ -504,17 +675,101 @@ export function ModelForm({
             <p className="text-xs text-muted-foreground">
               💡 {t('form.strategyHint')}
             </p>
-          </div>
+          </div>}
 
-          {/* Status */}
-          <div className="flex items-center justify-between">
-            <Label htmlFor="is_active">{t('form.enabledStatusLabel')}</Label>
-            <Switch
-              id="is_active"
-              checked={isActive}
-              onCheckedChange={(checked) => setValue('is_active', checked)}
-            />
-          </div>
+          {!isAlias && (
+            <AdvancedSection
+              label={t('form.advancedLabel')}
+              open={advancedOpen}
+              onOpenChange={setAdvancedOpen}
+              contentClassName="divide-y divide-border p-0"
+            >
+              <div className="flex items-start justify-between gap-6 px-4 py-4">
+                <div className="space-y-1">
+                  <Label htmlFor="is_active">{t('form.enabledStatusLabel')}</Label>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t('form.enabledStatusHelp')}
+                  </p>
+                </div>
+                <Switch
+                  id="is_active"
+                  className="mt-0.5"
+                  checked={isActive}
+                  onCheckedChange={(checked) => setValue('is_active', checked)}
+                />
+              </div>
+
+              {supportsDisableThinking && (
+                <div className="flex items-start justify-between gap-6 px-4 py-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="disable_thinking">
+                      {t('form.disableThinkingLabel')}
+                    </Label>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t('form.disableThinkingHelp')}
+                    </p>
+                  </div>
+                  <Switch
+                    id="disable_thinking"
+                    className="mt-0.5"
+                    checked={disableThinking}
+                    onCheckedChange={(checked) =>
+                      setValue('disable_thinking', checked)
+                    }
+                  />
+                </div>
+              )}
+
+              <div className="space-y-4 px-4 py-4">
+                <div className="flex items-start justify-between gap-6">
+                  <div className="space-y-1">
+                    <Label htmlFor="latency_routing_enabled">
+                      {t('form.latencyRoutingLabel')}
+                    </Label>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t('form.latencyRoutingHelp')}
+                    </p>
+                  </div>
+                  <Switch
+                    id="latency_routing_enabled"
+                    className="mt-0.5"
+                    checked={latencyRoutingEnabled}
+                    onCheckedChange={(checked) =>
+                      setValue('latency_routing_enabled', checked)
+                    }
+                  />
+                </div>
+
+                {latencyRoutingEnabled && (
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                    {[
+                      ['ttft_threshold_ms', 'latencyThresholdLabel', 100, 300000],
+                      ['latency_min_samples', 'latencyMinSamplesLabel', 1, 10000],
+                      ['latency_breach_count', 'latencyBreachCountLabel', 1, 100],
+                      ['latency_penalty_weight_percent', 'latencyPenaltyLabel', 1, 100],
+                      ['latency_cooldown_seconds', 'latencyCooldownLabel', 1, 86400],
+                      ['latency_recovery_count', 'latencyRecoveryCountLabel', 1, 100],
+                    ].map(([name, label, min, max]) => (
+                      <div className="space-y-2" key={String(name)}>
+                        <Label htmlFor={String(name)}>{t(`form.${label}`)}</Label>
+                        <Input
+                          id={String(name)}
+                          type="number"
+                          min={Number(min)}
+                          max={Number(max)}
+                          {...register(name as keyof FormData, {
+                            required: true,
+                            min: Number(min),
+                            max: Number(max),
+                          })}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </AdvancedSection>
+          )}
 
 
 
@@ -522,12 +777,17 @@ export function ModelForm({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleOpenChange(false)}
               disabled={loading}
             >
               {tCommon('cancel')}
             </Button>
-            <Button type="submit" disabled={loading}>
+            <Button
+              type="submit"
+              disabled={
+                loading || (isAlias && (aliasTargetsLoading || aliasTargetsError))
+              }
+            >
               {loading ? tCommon('saving') : tCommon('save')}
             </Button>
           </DialogFooter>

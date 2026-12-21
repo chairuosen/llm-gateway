@@ -20,6 +20,7 @@ import {
 import { Pagination, ConfirmDialog, LoadingSpinner, ErrorState, EmptyState } from '@/components/common';
 import {
   useModels,
+  useAliasTargets,
   useModelStats,
   useCreateModel,
   useUpdateModel,
@@ -28,6 +29,7 @@ import {
 import { exportModels, importModels } from '@/lib/api';
 import {
   ModelExport,
+  ModelListSortBy,
   ModelMapping,
   ModelMappingCreate,
   ModelMappingUpdate,
@@ -35,6 +37,7 @@ import {
   SelectionStrategy,
 } from '@/types';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { parseNumberParam, parseStringParam, setParam } from '@/lib/utils';
 
 /**
@@ -52,7 +55,15 @@ function ModelsContent() {
   const t = useTranslations('models');
   const tCommon = useTranslations('common');
   const router = useRouter();
+  const queryClient = useQueryClient();
   const searchParams = useSearchParams();
+
+  const parseSortByParam = useCallback(
+    (value: string | null): ModelListSortBy | undefined => (
+      value === 'requested_model_asc' || value === 'requested_model_desc' ? value : undefined
+    ),
+    []
+  );
 
   const buildStateFromParams = useCallback(() => {
     const parsedPage = parseNumberParam(searchParams.get('page'), { min: 1 }) ?? 1;
@@ -65,13 +76,17 @@ function ModelsContent() {
         (parseStringParam(searchParams.get('strategy')) as SelectionStrategy | 'all') ?? 'all',
       is_active: parseStringParam(searchParams.get('is_active')) ?? 'all',
     };
+    const parsedSortBy = parseSortByParam(searchParams.get('sort_by'));
 
-    return { parsedPage, parsedPageSize, parsedFilters };
-  }, [searchParams]);
+    return { parsedPage, parsedPageSize, parsedFilters, parsedSortBy };
+  }, [parseSortByParam, searchParams]);
 
   // Pagination state
   const [page, setPage] = useState(() => buildStateFromParams().parsedPage);
   const [pageSize, setPageSize] = useState(() => buildStateFromParams().parsedPageSize);
+  const [sortBy, setSortBy] = useState<ModelListSortBy | undefined>(
+    () => buildStateFromParams().parsedSortBy
+  );
 
   // Form dialog state
   const [formOpen, setFormOpen] = useState(false);
@@ -97,10 +112,11 @@ function ModelsContent() {
   ), []);
 
   useEffect(() => {
-    const { parsedPage, parsedPageSize, parsedFilters } = buildStateFromParams();
+    const { parsedPage, parsedPageSize, parsedFilters, parsedSortBy } = buildStateFromParams();
     setPage((prev) => (prev === parsedPage ? prev : parsedPage));
     setPageSize((prev) => (prev === parsedPageSize ? prev : parsedPageSize));
     setFilters((prev) => (areFiltersEqual(prev, parsedFilters) ? prev : parsedFilters));
+    setSortBy((prev) => (prev === parsedSortBy ? prev : parsedSortBy));
   }, [areFiltersEqual, buildStateFromParams]);
 
   const queryString = useMemo(() => {
@@ -118,8 +134,11 @@ function ModelsContent() {
     if (filters.is_active && filters.is_active !== 'all') {
       setParam(params, 'is_active', filters.is_active);
     }
+    if (sortBy) {
+      setParam(params, 'sort_by', sortBy);
+    }
     return params.toString();
-  }, [filters, page, pageSize]);
+  }, [filters, page, pageSize, sortBy]);
 
   const returnTo = useMemo(
     () => (queryString ? `/models?${queryString}` : '/models'),
@@ -142,7 +161,14 @@ function ModelsContent() {
     model_type: filters.model_type === 'all' ? undefined : (filters.model_type as ModelType),
     strategy: filters.strategy === 'all' ? undefined : (filters.strategy as SelectionStrategy),
     is_active: filters.is_active === 'all' ? undefined : filters.is_active === 'active',
+    sort_by: sortBy,
   });
+  const {
+    data: aliasTargets = [],
+    isLoading: aliasTargetsLoading,
+    isError: aliasTargetsError,
+    refetch: refetchAliasTargets,
+  } = useAliasTargets(formOpen);
   const { data: statsData } = useModelStats();
 
   // Mutations
@@ -152,6 +178,15 @@ function ModelsContent() {
 
   // File Input Ref
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleRequestedModelSortChange = useCallback(() => {
+    setSortBy((current) => {
+      if (current === undefined) return 'requested_model_asc';
+      if (current === 'requested_model_asc') return 'requested_model_desc';
+      return undefined;
+    });
+    setPage(1);
+  }, []);
 
   // Open create form
   const handleCreate = () => {
@@ -191,8 +226,12 @@ function ModelsContent() {
         await createMutation.mutateAsync(createData);
         const requestedModel = createData.requested_model;
         if (requestedModel) {
+          const detailModel =
+            createData.model_type === 'alias' && createData.alias_target_model
+              ? createData.alias_target_model
+              : requestedModel;
           router.push(
-            `/models/detail?model=${encodeURIComponent(requestedModel)}&returnTo=${encodeURIComponent(returnTo)}`
+            `/models/detail?model=${encodeURIComponent(detailModel)}&returnTo=${encodeURIComponent(returnTo)}`
           );
         }
       }
@@ -268,7 +307,7 @@ function ModelsContent() {
         );
       }
       
-      refetch();
+      await queryClient.invalidateQueries({ queryKey: ['models'] });
     } catch (error) {
       console.error('Import failed:', error);
       if (error instanceof Error) {
@@ -345,6 +384,8 @@ function ModelsContent() {
                 statsByModel={Object.fromEntries(
                   (statsData ?? []).map((stat) => [stat.requested_model, stat])
                 )}
+                requestedModelSort={sortBy}
+                onRequestedModelSortChange={handleRequestedModelSortChange}
                 onEdit={handleEdit}
                 onDelete={handleDelete}
                 onTest={handleTest}
@@ -367,6 +408,12 @@ function ModelsContent() {
         open={formOpen}
         onOpenChange={setFormOpen}
         model={editingModel}
+        aliasTargets={aliasTargets.filter(
+          (item) => item.requested_model !== editingModel?.requested_model
+        )}
+        aliasTargetsLoading={aliasTargetsLoading}
+        aliasTargetsError={aliasTargetsError}
+        onRetryAliasTargets={() => void refetchAliasTargets()}
         onSubmit={handleSubmit}
         loading={createMutation.isPending || updateMutation.isPending}
       />

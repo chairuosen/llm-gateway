@@ -9,6 +9,8 @@ export interface ApiKey {
   key_name: string;
   key_value: string;          // Sanitized in lists, fully returned on creation
   is_active: boolean;
+  record_details: boolean;    // Whether to record request detail payload (bodies & headers)
+  is_mcp_admin: boolean;      // Whether this key is granted MCP admin capability
   created_at: string;
   last_used_at?: string | null;
   // Period costs (USD)
@@ -25,18 +27,21 @@ export interface ApiKey {
 
 /** Create API Key Request */
 export interface ApiKeyCreate {
-  key_name: string;
   allowed_models?: string[] | null;
+  key_name: string;
+  record_details?: boolean;
 }
 
 /** Update API Key Request */
 export interface ApiKeyUpdate {
-  key_name?: string;
-  is_active?: boolean;
+  allowed_models?: string[] | null;
   daily_cost_limit?: number | null;
   weekly_cost_limit?: number | null;
   monthly_cost_limit?: number | null;
-  allowed_models?: string[] | null;
+  key_name?: string;
+  is_active?: boolean;
+  record_details?: boolean;
+  is_mcp_admin?: boolean;
 }
 
 /** API Key List Query Params */

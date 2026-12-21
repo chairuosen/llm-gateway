@@ -6,6 +6,7 @@
 import { get, post, put, del } from './client';
 import {
   ModelMapping,
+  ModelAliasTarget,
   ModelMappingCreate,
   ModelMappingUpdate,
   ModelMappingProvider,
@@ -41,6 +42,10 @@ export async function getModels(
   params?: ModelListParams
 ): Promise<PaginatedResponse<ModelMapping>> {
   return get<PaginatedResponse<ModelMapping>>(MODELS_URL, params as Record<string, unknown>);
+}
+
+export async function getAliasTargets(): Promise<ModelAliasTarget[]> {
+  return get<ModelAliasTarget[]>(`${MODELS_URL}/alias-targets`);
 }
 
 /**
@@ -186,30 +191,6 @@ export async function testModel(
     `${MODELS_URL}/${encodeURIComponent(requestedModel)}/test`,
     data
   );
-}
-
-export async function resetCircuitBreaker(): Promise<{ ok: boolean; message: string }> {
-  return post<{ ok: boolean; message: string }>('/api/admin/circuit-breaker/reset', {});
-}
-
-export type CircuitBreakerStatus = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
-
-export interface CircuitBreakerState {
-  status: CircuitBreakerStatus;
-  consecutive_failures: number;
-  opened_seconds_ago: number | null;
-}
-
-export async function getCircuitBreakerStates(): Promise<Record<string, CircuitBreakerState>> {
-  return get<Record<string, CircuitBreakerState>>('/api/admin/circuit-breaker/states');
-}
-
-export async function resetMappingCircuitBreaker(mappingId: number): Promise<{ ok: boolean; existed: boolean; key: string }> {
-  return post<{ ok: boolean; existed: boolean; key: string }>(`/api/admin/circuit-breaker/reset/mapping/${mappingId}`, {});
-}
-
-export async function openMappingCircuitBreaker(mappingId: number): Promise<{ ok: boolean; key: string }> {
-  return post<{ ok: boolean; key: string }>(`/api/admin/circuit-breaker/open/mapping/${mappingId}`, {});
 }
 
 export interface ProviderPriorityItem {

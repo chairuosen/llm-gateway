@@ -12,10 +12,23 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from contextlib import aclosing
+
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Union
+
+import anyio
+
+from app.common.reasoning import (
+    ANTHROPIC_THINKING_STYLE_OPTION,
+    normalize_reasoning_for_anthropic,
+    normalize_reasoning_for_openai,
+)
+from app.common.usage_extractor import extract_usage_details
+from app.common.stream_heartbeat import with_heartbeat
 
 from .base import (
     ConversionResult,
+    DEFAULT_MAX_TOKENS,
     IRequestConverter,
     IResponseConverter,
     IStreamConverter,
@@ -59,6 +72,11 @@ try:
         StreamEventType,
     )
     from api_protocol_converter.stream import SSEFormatter, SSEParser
+    from api_protocol_converter.converters.openai_chat_stream import OpenAIChatStreamBlocks
+    from api_protocol_converter.converters.thinking_extra import (
+        strip_anthropic_extra,
+        thinking_extra,
+    )
 
     _HAS_SDK = True
 except ImportError as e:
@@ -66,6 +84,8 @@ except ImportError as e:
     _SDK_IMPORT_ERROR = str(e)
 
 logger = logging.getLogger(__name__)
+
+ANTHROPIC_HEARTBEAT_INTERVAL_SECONDS = 15.0
 
 _OPENAI_CHAT_PATH = "/v1/chat/completions"
 _OPENAI_COMPLETIONS_PATH = "/v1/completions"
@@ -76,6 +96,45 @@ _OPENAI_IMAGE_PATHS = {
     "/v1/images/edits",
     "/v1/images/variations",
 }
+
+
+def _usage_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return default
+
+
+def _anthropic_usage_total_input(usage: Dict[str, Any]) -> int:
+    return (
+        _usage_int(usage.get("input_tokens"))
+        + _usage_int(usage.get("cache_creation_input_tokens"))
+        + _usage_int(usage.get("cache_read_input_tokens"))
+    )
+
+
+def _openai_usage_cache_read(usage: Dict[str, Any]) -> int:
+    details = (
+        usage.get("input_tokens_details")
+        or usage.get("prompt_tokens_details")
+        or {}
+    )
+    if isinstance(details, dict):
+        return _usage_int(details.get("cached_tokens"))
+    return _usage_int(usage.get("cached_tokens"))
+
+
+def _openai_usage_uncached_input(usage: Dict[str, Any]) -> int:
+    prompt_tokens = _usage_int(
+        usage.get("prompt_tokens"),
+        _usage_int(usage.get("input_tokens")),
+    )
+    return max(prompt_tokens - _openai_usage_cache_read(usage), 0)
 
 
 def _protocol_to_sdk(protocol: Protocol) -> "SDKProtocol":
@@ -265,6 +324,7 @@ def _openai_completions_to_chat_request(body: Dict[str, Any]) -> Dict[str, Any]:
         "frequency_penalty",
         "logprobs",
         "user",
+        "reasoning",
     )
     for key in passthrough:
         if key in body:
@@ -471,17 +531,158 @@ def _clean_gemini_schema(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return schema
 
+    unsupported_keys = {
+        "additionalProperties",
+        "allOf",
+        "const",
+        "contains",
+        "contentEncoding",
+        "contentMediaType",
+        "contentSchema",
+        "dependencies",
+        "dependentRequired",
+        "dependentSchemas",
+        "else",
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "if",
+        "maxContains",
+        "multipleOf",
+        "not",
+        "patternProperties",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
     cleaned = {}
     for k, v in schema.items():
-        if k in ("patternProperties", "additionalProperties"):
+        if k in unsupported_keys or k.startswith("$"):
             continue
-        cleaned_value = _clean_gemini_schema(v)
+        if k in ("default", "example"):
+            cleaned_value = copy.deepcopy(v)
+        else:
+            cleaned_value = _clean_gemini_schema(v)
         if k == "required" and cleaned_value == []:
             continue
         if cleaned_value in (None, {}, [], ()):
             continue
         cleaned[k] = cleaned_value
     return cleaned
+
+
+def sanitize_gemini_request_body(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip unsupported schema keywords from Gemini request payloads."""
+    out = copy.deepcopy(body)
+
+    tools = out.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            declarations = tool.get("functionDeclarations")
+            if not isinstance(declarations, list):
+                continue
+            for decl in declarations:
+                if not isinstance(decl, dict):
+                    continue
+                params = decl.get("parameters")
+                if isinstance(params, dict):
+                    cleaned_params = _clean_gemini_schema(params)
+                    if cleaned_params:
+                        decl["parameters"] = cleaned_params
+                    else:
+                        decl.pop("parameters", None)
+
+    generation_config = out.get("generationConfig")
+    if isinstance(generation_config, dict):
+        response_schema = generation_config.get("responseSchema")
+        if isinstance(response_schema, dict):
+            cleaned_schema = _clean_gemini_schema(response_schema)
+            if cleaned_schema:
+                generation_config["responseSchema"] = cleaned_schema
+            else:
+                generation_config.pop("responseSchema", None)
+
+    return out
+
+
+def _sanitize_gemini_request_body(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Backward-compatible private alias for Gemini request sanitization."""
+    return sanitize_gemini_request_body(body)
+
+
+_ANTHROPIC_TOP_LEVEL_COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+
+def sanitize_anthropic_tool_schema(schema: Any) -> Any:
+    """Strip top-level anyOf/oneOf/allOf from a tool input schema for Anthropic.
+
+    The Anthropic API rejects ``tool.input_schema`` that has ``anyOf``,
+    ``oneOf``, or ``allOf`` at the top level. This collapses those combinators
+    into a plain object schema:
+
+    - each branch's ``properties`` is merged into the top-level ``properties``
+      (union; existing keys win),
+    - top-level ``required`` is cleared (mutually-exclusive branches cannot be
+      expressed as a single required list),
+    - the combinator keys are removed and ``type``/``properties`` are ensured.
+
+    Only the top level is touched; nested combinators are valid for Anthropic
+    and are left intact. Returns a deep copy and never mutates the input.
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    if not any(key in schema for key in _ANTHROPIC_TOP_LEVEL_COMBINATORS):
+        return copy.deepcopy(schema)
+
+    cleaned = copy.deepcopy(schema)
+    merged_properties: Dict[str, Any] = dict(cleaned.get("properties") or {})
+
+    for key in _ANTHROPIC_TOP_LEVEL_COMBINATORS:
+        branches = cleaned.pop(key, None)
+        if not isinstance(branches, list):
+            continue
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            branch_properties = branch.get("properties")
+            if isinstance(branch_properties, dict):
+                for prop_name, prop_schema in branch_properties.items():
+                    merged_properties.setdefault(prop_name, prop_schema)
+
+    cleaned["type"] = "object"
+    cleaned["properties"] = merged_properties
+    cleaned["required"] = []
+    return cleaned
+
+
+def sanitize_anthropic_tools(tools: Any) -> Any:
+    """Strip top-level combinators from OpenAI-format tool parameters.
+
+    Mirrors :func:`sanitize_gemini_request_body`'s defensive traversal: walks
+    ``tools[].function.parameters`` and rewrites each via
+    :func:`sanitize_anthropic_tool_schema`. Non-dict / malformed entries are
+    skipped. Returns a new list and never mutates the input.
+    """
+    if not isinstance(tools, list):
+        return tools
+
+    out: List[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            out.append(tool)
+            continue
+        new_tool = copy.deepcopy(tool)
+        function = new_tool.get("function")
+        if isinstance(function, dict):
+            params = function.get("parameters")
+            if isinstance(params, dict):
+                function["parameters"] = sanitize_anthropic_tool_schema(params)
+        out.append(new_tool)
+    return out
 
 
 def _openai_tools_to_gemini_tools(tools: Any) -> Optional[list[Dict[str, Any]]]:
@@ -697,7 +898,7 @@ def _openai_chat_to_gemini_request(
     stream = bool(body.get("stream"))
     return ConversionResult(
         path=_build_gemini_generate_path(target_model, stream),
-        body=out,
+        body=sanitize_gemini_request_body(out),
     )
 
 
@@ -1220,6 +1421,8 @@ class SDKRequestConverter(IRequestConverter):
         options = options or {}
 
         try:
+            original_body = copy.deepcopy(body)
+
             if self._source == Protocol.GEMINI:
                 openai_result = _gemini_request_to_openai_chat(path, body, target_model)
                 if self._target == Protocol.OPENAI:
@@ -1284,7 +1487,10 @@ class SDKRequestConverter(IRequestConverter):
 
             # Normalize OpenAI request
             if self._source == Protocol.OPENAI:
-                body = _normalize_openai_tooling_fields(body)
+                if path == _OPENAI_COMPLETIONS_PATH:
+                    body = _openai_completions_to_chat_request(body)
+                else:
+                    body = _normalize_openai_tooling_fields(body)
             elif self._source == Protocol.OPENAI_RESPONSES:
                 body = _normalize_openai_responses_tooling_fields(body)
 
@@ -1293,7 +1499,7 @@ class SDKRequestConverter(IRequestConverter):
 
             # Handle max_tokens for Anthropic target
             if self._target == Protocol.ANTHROPIC:
-                body = self._ensure_max_tokens_for_anthropic(body)
+                body = self._ensure_max_tokens_for_anthropic(body, options=options)
 
             # Remove stream_options and include_usage when streaming to OpenAI or OpenAI Responses
             # These parameters are not supported by all providers and can cause errors
@@ -1315,6 +1521,18 @@ class SDKRequestConverter(IRequestConverter):
             # Set target model
             converted["model"] = target_model
 
+            if self._target in (Protocol.OPENAI, Protocol.OPENAI_RESPONSES):
+                converted = normalize_reasoning_for_openai(
+                    converted,
+                    source_body=original_body,
+                )
+            elif self._target == Protocol.ANTHROPIC:
+                converted = normalize_reasoning_for_anthropic(
+                    converted,
+                    source_body=original_body,
+                    thinking_style=options.get(ANTHROPIC_THINKING_STYLE_OPTION),
+                )
+
             # Get target path
             target_path = self.get_target_path(path)
 
@@ -1334,7 +1552,12 @@ class SDKRequestConverter(IRequestConverter):
                 target_protocol=self._target.value,
             ) from e
 
-    def _ensure_max_tokens_for_anthropic(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    def _ensure_max_tokens_for_anthropic(
+        self,
+        body: Dict[str, Any],
+        *,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Ensure max_tokens is set when converting to Anthropic protocol.
 
@@ -1347,25 +1570,39 @@ class SDKRequestConverter(IRequestConverter):
         so the SDK decoder can read it properly.
         """
         body = copy.deepcopy(body)
+        default_parameters = (options or {}).get("default_parameters")
+        configured_max_tokens = None
+        if isinstance(default_parameters, dict):
+            configured_max_tokens = default_parameters.get("max_tokens")
+
+        # The SDK conversion happens after this method. Put the provider default
+        # on the source field that the SDK decoder understands; otherwise the
+        # hard-coded fallback below makes the request look explicit and prevents
+        # the configured default from taking effect.
+        fallback_max_tokens = (
+            configured_max_tokens
+            if configured_max_tokens is not None
+            else DEFAULT_MAX_TOKENS
+        )
 
         if self._source == Protocol.OPENAI_RESPONSES:
             # For OpenAI Responses, ensure max_output_tokens is set
             if body.get("max_output_tokens") is None:
-                body["max_output_tokens"] = 4096
+                body["max_output_tokens"] = fallback_max_tokens
         elif self._source == Protocol.OPENAI:
             # For OpenAI Chat, ensure max_tokens or max_completion_tokens is set
             if (
                 body.get("max_tokens") is None
                 and body.get("max_completion_tokens") is None
             ):
-                body["max_tokens"] = 4096
+                body["max_tokens"] = fallback_max_tokens
         elif self._source == Protocol.ANTHROPIC:
             # For Anthropic source, ensure max_tokens is set
             if body.get("max_tokens") is None:
                 if body.get("max_completion_tokens") is not None:
                     body["max_tokens"] = body["max_completion_tokens"]
                 else:
-                    body["max_tokens"] = 4096
+                    body["max_tokens"] = fallback_max_tokens
 
         return body
 
@@ -1461,6 +1698,40 @@ class SDKResponseConverter(IResponseConverter):
                 options=options,
             )
 
+            usage = body.get("usage") if isinstance(body, dict) else None
+            if isinstance(usage, dict):
+                if self._source == Protocol.ANTHROPIC and self._target in (
+                    Protocol.OPENAI,
+                    Protocol.OPENAI_RESPONSES,
+                ):
+                    prompt_tokens = _anthropic_usage_total_input(usage)
+                    output_tokens = _usage_int(usage.get("output_tokens"))
+                    converted["usage"] = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": output_tokens,
+                        "total_tokens": prompt_tokens + output_tokens,
+                    }
+                    cache_read = _usage_int(usage.get("cache_read_input_tokens"))
+                    if cache_read:
+                        converted["usage"]["prompt_tokens_details"] = {
+                            "cached_tokens": cache_read,
+                        }
+                elif self._source in (
+                    Protocol.OPENAI,
+                    Protocol.OPENAI_RESPONSES,
+                ) and self._target == Protocol.ANTHROPIC:
+                    output_tokens = _usage_int(
+                        usage.get("completion_tokens"),
+                        _usage_int(usage.get("output_tokens")),
+                    )
+                    converted["usage"] = {
+                        "input_tokens": _openai_usage_uncached_input(usage),
+                        "output_tokens": output_tokens,
+                    }
+                    cache_read = _openai_usage_cache_read(usage)
+                    if cache_read:
+                        converted["usage"]["cache_read_input_tokens"] = cache_read
+
             return converted
 
         except Exception as e:
@@ -1498,6 +1769,39 @@ class SDKStreamConverter(IStreamConverter):
         return self._target
 
     async def convert(
+        self,
+        upstream: AsyncGenerator[bytes, None],
+        model: str,
+        *,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[bytes, None]:
+        try:
+            # Close the owned input even when the consumer stops at a yielded event.
+            async with aclosing(
+                self._convert(upstream, model, options=options)
+            ) as converted:
+                if (
+                    self._target == Protocol.ANTHROPIC
+                    and self._source != Protocol.ANTHROPIC
+                ):
+                    async with aclosing(
+                        with_heartbeat(
+                            converted,
+                            interval=ANTHROPIC_HEARTBEAT_INTERVAL_SECONDS,
+                            heartbeat=_encode_sse_json({"type": "ping"}, event="ping"),
+                        )
+                    ) as alive:
+                        async for chunk in alive:
+                            yield chunk
+                else:
+                    async for chunk in converted:
+                        yield chunk
+
+        finally:
+            with anyio.CancelScope(shield=True):
+                await upstream.aclose()
+
+    async def _convert(
         self,
         upstream: AsyncGenerator[bytes, None],
         model: str,
@@ -1599,11 +1903,31 @@ class SDKStreamConverter(IStreamConverter):
         decoder = _SSEDecoder()
         response_id: Optional[str] = None
         sent_role = False
-        current_tool_id: Optional[str] = None
-        current_tool_name: Optional[str] = None
-        current_tool_index = 0
+        # Anthropic block index -> (OpenAI tool index, arguments emitted).
+        active_tools: dict[int, tuple[int, bool]] = {}
+        next_tool_index = 0
         done = False
         final_usage: Optional[Dict[str, Any]] = None
+        # Signed thinking blocks waiting to ride on the next tool call, so the
+        # client can replay them (see thinking_extra).
+        pending_thinking: List[Dict[str, Any]] = []
+        current_thinking: Optional[Dict[str, Any]] = None
+
+        def argument_chunk(tool_index: int, arguments: str) -> bytes:
+            delta = {
+                "tool_calls": [
+                    {"index": tool_index, "function": {"arguments": arguments}}
+                ]
+            }
+            return _encode_sse_json(
+                self._create_openai_chunk(response_id, model, delta, None)
+            )
+
+        def flush_open_tools() -> Iterator[bytes]:
+            for tool_index, arguments_emitted in sorted(active_tools.values()):
+                if not arguments_emitted:
+                    yield argument_chunk(tool_index, "{}")
+            active_tools.clear()
 
         async for chunk in upstream:
             for payload in decoder.feed(chunk):
@@ -1618,6 +1942,26 @@ class SDKStreamConverter(IStreamConverter):
                     continue
 
                 event_type = data.get("type")
+                raw_index = data.get("index")
+                has_index = type(raw_index) is int
+                block_index = raw_index if has_index else 0
+                if (
+                    not has_index
+                    and event_type in ("content_block_delta", "content_block_stop")
+                    and len(active_tools) == 1
+                ):
+                    block_index = next(iter(active_tools))
+
+                if event_type == "content_block_stop":
+                    if current_thinking is not None and current_thinking["signature"]:
+                        pending_thinking.append(current_thinking)
+                    current_thinking = None
+                    tool_state = active_tools.pop(block_index, None)
+                    if tool_state is not None:
+                        tool_index, arguments_emitted = tool_state
+                        if not arguments_emitted:
+                            yield argument_chunk(tool_index, "{}")
+                    continue
 
                 if event_type == "message_start":
                     message = data.get("message", {})
@@ -1626,7 +1970,7 @@ class SDKStreamConverter(IStreamConverter):
                         # Extract initial usage from message_start
                         initial_usage = message.get("usage")
                         if isinstance(initial_usage, dict):
-                            input_tokens = initial_usage.get("input_tokens", 0)
+                            input_tokens = _anthropic_usage_total_input(initial_usage)
                             # Initialize final_usage with input_tokens from message_start
                             final_usage = {
                                 "prompt_tokens": input_tokens,
@@ -1651,31 +1995,62 @@ class SDKStreamConverter(IStreamConverter):
                                         response_id, model, delta, None
                                     )
                                 )
-                        elif block_type == "tool_use":
-                            current_tool_id = content_block.get("id")
-                            current_tool_name = content_block.get("name")
-                            if isinstance(data.get("index"), int):
-                                current_tool_index = data["index"]
-                            tool_args = content_block.get("input")
-                            if isinstance(tool_args, dict):
-                                arguments = json.dumps(tool_args, ensure_ascii=False)
-                            elif isinstance(tool_args, str):
-                                arguments = tool_args
-                            else:
-                                arguments = "{}"
-                            delta = {
-                                "tool_calls": [
-                                    {
-                                        "index": current_tool_index,
-                                        "id": current_tool_id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": current_tool_name,
-                                            "arguments": arguments,
-                                        },
-                                    }
-                                ]
+                        elif block_type == "redacted_thinking":
+                            redacted = content_block.get("data")
+                            if isinstance(redacted, str) and redacted:
+                                pending_thinking.append(
+                                    {"type": "redacted_thinking", "data": redacted}
+                                )
+                        elif block_type == "thinking":
+                            thinking = content_block.get("thinking")
+                            if not isinstance(thinking, str):
+                                thinking = ""
+                            signature = content_block.get("signature")
+                            current_thinking = {
+                                "type": "thinking",
+                                "thinking": thinking,
+                                "signature": signature if isinstance(signature, str) else "",
                             }
+                            if thinking:
+                                delta = {"reasoning_content": thinking}
+                                if not sent_role:
+                                    delta["role"] = "assistant"
+                                    sent_role = True
+                                yield _encode_sse_json(
+                                    self._create_openai_chunk(
+                                        response_id, model, delta, None
+                                    )
+                                )
+                        elif block_type == "tool_use":
+                            tool_index = next_tool_index
+                            next_tool_index += 1
+                            tool_args = content_block.get("input")
+                            # Anthropic normally starts with an empty input placeholder.
+                            arguments = ""
+                            if isinstance(tool_args, dict) and tool_args:
+                                arguments = json.dumps(tool_args, ensure_ascii=False)
+                            elif (
+                                isinstance(tool_args, str)
+                                and tool_args.strip()
+                                and tool_args.strip() != "{}"
+                            ):
+                                arguments = tool_args
+                            active_tools[block_index] = (tool_index, bool(arguments))
+                            tool_call: Dict[str, Any] = {
+                                "index": tool_index,
+                                "id": content_block.get("id"),
+                                "type": "function",
+                                "function": {
+                                    "name": content_block.get("name"),
+                                    "arguments": arguments,
+                                },
+                            }
+                            if pending_thinking:
+                                tool_call["extra_content"] = thinking_extra(
+                                    pending_thinking
+                                )
+                                pending_thinking = []
+                            delta = {"tool_calls": [tool_call]}
                             if not sent_role:
                                 delta["role"] = "assistant"
                                 sent_role = True
@@ -1702,22 +2077,16 @@ class SDKStreamConverter(IStreamConverter):
                                         response_id, model, delta, None
                                     )
                                 )
-                        elif delta_type == "input_json_delta":
-                            partial_json = delta_obj.get("partial_json") or ""
-                            if partial_json:
-                                delta = {
-                                    "tool_calls": [
-                                        {
-                                            "index": current_tool_index,
-                                            "id": current_tool_id,
-                                            "type": "function",
-                                            "function": {
-                                                "name": current_tool_name,
-                                                "arguments": partial_json,
-                                            },
-                                        }
-                                    ]
-                                }
+                        elif delta_type == "thinking_delta":
+                            # Surface Anthropic thinking as the de-facto
+                            # OpenAI-compatible `reasoning_content` field.
+                            thinking = delta_obj.get("thinking")
+                            if not isinstance(thinking, str):
+                                thinking = ""
+                            if current_thinking is not None:
+                                current_thinking["thinking"] += thinking
+                            if thinking:
+                                delta = {"reasoning_content": thinking}
                                 if not sent_role:
                                     delta["role"] = "assistant"
                                     sent_role = True
@@ -1726,6 +2095,21 @@ class SDKStreamConverter(IStreamConverter):
                                         response_id, model, delta, None
                                     )
                                 )
+                        elif delta_type == "signature_delta":
+                            signature = delta_obj.get("signature")
+                            if current_thinking is not None and isinstance(signature, str):
+                                current_thinking["signature"] += signature
+                        elif delta_type == "input_json_delta":
+                            partial_json = delta_obj.get("partial_json")
+                            tool_state = active_tools.get(block_index)
+                            if (
+                                isinstance(partial_json, str)
+                                and partial_json
+                                and tool_state is not None
+                            ):
+                                tool_index, _ = tool_state
+                                active_tools[block_index] = (tool_index, True)
+                                yield argument_chunk(tool_index, partial_json)
                     continue
 
                 if event_type == "message_delta":
@@ -1739,37 +2123,22 @@ class SDKStreamConverter(IStreamConverter):
                     usage_data = data.get("usage")
                     if isinstance(usage_data, dict):
                         # Convert Anthropic usage format to OpenAI format
-                        input_tokens = usage_data.get("input_tokens", 0)
-                        output_tokens = usage_data.get("output_tokens", 0)
+                        input_tokens = _anthropic_usage_total_input(usage_data)
+                        output_tokens = _usage_int(usage_data.get("output_tokens"))
                         final_usage = {
                             "prompt_tokens": input_tokens,
                             "completion_tokens": output_tokens,
                             "total_tokens": input_tokens + output_tokens,
                         }
-                        # Include Anthropic cache tokens in both OpenAI and native fields.
-                        # prompt_tokens_details.cached_tokens follows OpenAI convention
-                        # (maps cache_read_input_tokens for client compatibility).
-                        # The original Anthropic fields are also preserved so that the
-                        # gateway's billing layer can distinguish read vs creation costs.
-                        if (
-                            "cache_creation_input_tokens" in usage_data
-                            or "cache_read_input_tokens" in usage_data
-                        ):
+                        # Include cache tokens if available
+                        cache_read = _usage_int(usage_data.get("cache_read_input_tokens"))
+                        if cache_read:
                             final_usage["prompt_tokens_details"] = {
-                                "cached_tokens": usage_data.get(
-                                    "cache_read_input_tokens", 0
-                                ),
+                                "cached_tokens": cache_read,
                             }
-                            # Preserve Anthropic-specific fields for accurate billing
-                            if usage_data.get("cache_creation_input_tokens"):
-                                final_usage["cache_creation_input_tokens"] = usage_data[
-                                    "cache_creation_input_tokens"
-                                ]
-                            if usage_data.get("cache_read_input_tokens"):
-                                final_usage["cache_read_input_tokens"] = usage_data[
-                                    "cache_read_input_tokens"
-                                ]
 
+                    for open_tool_chunk in flush_open_tools():
+                        yield open_tool_chunk
                     yield _encode_sse_json(
                         self._create_openai_chunk(response_id, model, {}, finish_reason)
                     )
@@ -1792,11 +2161,15 @@ class SDKStreamConverter(IStreamConverter):
 
                 if event_type == "message_stop":
                     if not done:
+                        for open_tool_chunk in flush_open_tools():
+                            yield open_tool_chunk
                         yield _encode_sse_data("[DONE]")
                         done = True
                     continue
 
         if not done:
+            for open_tool_chunk in flush_open_tools():
+                yield open_tool_chunk
             yield _encode_sse_data("[DONE]")
 
     async def _convert_openai_to_anthropic(
@@ -1809,12 +2182,19 @@ class SDKStreamConverter(IStreamConverter):
         sent_message_start = False
         sent_message_stop = False
 
-        # State tracking
-        current_block_index = 0
-        # current_block_type: "text" | "tool_use" | None
-        current_block_type: Optional[str] = None
-        # Track current tool call by id (more reliable than index which may be missing)
-        current_tool_call_id: Optional[str] = None
+        blocks = OpenAIChatStreamBlocks()
+        encoder = AnthropicMessagesEncoder()
+
+        def encode_blocks(events: List[IRStreamEvent]) -> Iterator[bytes]:
+            for event in events:
+                for encoded in encoder.encode_stream_event(event):
+                    yield _encode_sse_json(encoded, event=encoded["type"])
+
+        # Usage + stop_reason are emitted in the trailing flush, because OpenAI
+        # streams deliver the real usage in a final chunk with empty `choices`
+        # (often AFTER the finish_reason chunk). Capture them as we go.
+        last_usage = None
+        pending_stop_reason: Optional[str] = None
 
         async for chunk in upstream:
             for payload in decoder.feed(chunk):
@@ -1847,6 +2227,13 @@ class SDKStreamConverter(IStreamConverter):
                 except Exception:
                     continue
 
+                # Capture usage from every chunk BEFORE the empty-choices guard:
+                # the final usage chunk has `choices: []`, so reading it after the
+                # guard would drop it entirely.
+                chunk_usage = extract_usage_details(data)
+                if chunk_usage is not None:
+                    last_usage = chunk_usage
+
                 choices = data.get("choices", [])
                 if not choices:
                     continue
@@ -1855,133 +2242,64 @@ class SDKStreamConverter(IStreamConverter):
                 delta = choice.get("delta", {})
                 finish_reason = choice.get("finish_reason")
 
-                # Handle Text Content
-                content = delta.get("content")
-                if content is not None:
-                    # If we were in a tool block or this is the first block, start text block
-                    if current_block_type != "text":
-                        if current_block_type is not None:
-                            # Close previous block
-                            yield _encode_sse_json(
-                                {
-                                    "type": "content_block_stop",
-                                    "index": current_block_index,
-                                },
-                                event="content_block_stop",
-                            )
-                            current_block_index += 1
+                for encoded in encode_blocks(blocks.feed(delta)):
+                    yield encoded
 
-                        # Start new text block
-                        yield _encode_sse_json(
-                            {
-                                "type": "content_block_start",
-                                "index": current_block_index,
-                                "content_block": {"type": "text", "text": ""},
-                            },
-                            event="content_block_start",
-                        )
-                        current_block_type = "text"
-                        current_tool_call_id = None
-
-                    yield _encode_sse_json(
-                        {
-                            "type": "content_block_delta",
-                            "index": current_block_index,
-                            "delta": {"type": "text_delta", "text": content},
-                        },
-                        event="content_block_delta",
-                    )
-
-                # Handle Tool Calls
-                tool_calls = delta.get("tool_calls")
-                if tool_calls:
-                    for tool_call in tool_calls:
-                        t_id = tool_call.get("id")
-                        t_name = tool_call.get("function", {}).get("name", "")
-
-                        # Detect if this is a new tool call:
-                        # 1. If we're not currently in a tool_use block, it's new
-                        # 2. If the tool_call has an id and it differs from current, it's new
-                        # Note: Some providers (like Gemini) don't provide index field
-                        is_new_tool_call = False
-                        if current_block_type != "tool_use":
-                            is_new_tool_call = True
-                        elif t_id is not None and t_id != current_tool_call_id:
-                            is_new_tool_call = True
-
-                        if is_new_tool_call:
-                            if current_block_type is not None:
-                                # Close previous block
-                                yield _encode_sse_json(
-                                    {
-                                        "type": "content_block_stop",
-                                        "index": current_block_index,
-                                    },
-                                    event="content_block_stop",
-                                )
-                                current_block_index += 1
-
-                            # Start new tool block
-                            yield _encode_sse_json(
-                                {
-                                    "type": "content_block_start",
-                                    "index": current_block_index,
-                                    "content_block": {
-                                        "type": "tool_use",
-                                        "id": t_id or "",
-                                        "name": t_name,
-                                        "input": {},  # Empty input for now
-                                    },
-                                },
-                                event="content_block_start",
-                            )
-                            current_block_type = "tool_use"
-                            current_tool_call_id = t_id
-
-                        # Handle arguments
-                        args = tool_call.get("function", {}).get("arguments")
-                        if args:
-                            yield _encode_sse_json(
-                                {
-                                    "type": "content_block_delta",
-                                    "index": current_block_index,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": args,
-                                    },
-                                },
-                                event="content_block_delta",
-                            )
-
-                # Handle Finish Reason
                 if finish_reason:
-                    # Close any open block
-                    if current_block_type is not None:
-                        yield _encode_sse_json(
-                            {
-                                "type": "content_block_stop",
-                                "index": current_block_index,
-                            },
-                            event="content_block_stop",
-                        )
+                    for encoded in encode_blocks(blocks.finish()):
+                        yield encoded
 
-                    stop_reason = _map_openai_to_anthropic_finish_reason(finish_reason)
-                    yield _encode_sse_json(
-                        {
-                            "type": "message_delta",
-                            "delta": {"stop_reason": stop_reason},
-                            "usage": {"output_tokens": 0},
-                        },
-                        event="message_delta",
+                    pending_stop_reason = _map_openai_to_anthropic_finish_reason(
+                        finish_reason
                     )
 
-                    if not sent_message_stop:
-                        sent_message_stop = True
-                        yield _encode_sse_json(
-                            {"type": "message_stop"}, event="message_stop"
+        # Trailing flush: emit the terminal message_delta (carrying real usage)
+        # and message_stop once the upstream stream is fully drained.
+        if not sent_message_stop:
+            for encoded in encode_blocks(blocks.finish()):
+                yield encoded
+
+            # Emit the terminal message_delta only when we have something real to
+            # report — a finish_reason or upstream usage — and a message was started.
+            # This avoids a spurious zero-usage message_delta for malformed/empty
+            # upstreams (matching the prior behavior) while still carrying usage when
+            # the supplier reports it without a finish_reason.
+            if sent_message_start and (
+                pending_stop_reason is not None or last_usage is not None
+            ):
+                usage_payload: Dict[str, Any] = {"output_tokens": 0}
+                if last_usage is not None:
+                    cache_read_tokens = (
+                        last_usage.cache_read_input_tokens
+                        if last_usage.cache_read_input_tokens is not None
+                        else last_usage.cached_tokens
+                    )
+                    input_tokens = max(
+                        (last_usage.input_tokens or 0)
+                        - (cache_read_tokens or 0)
+                        - (last_usage.cache_creation_input_tokens or 0),
+                        0,
+                    )
+                    usage_payload = {
+                        "input_tokens": input_tokens,
+                        "output_tokens": last_usage.output_tokens or 0,
+                    }
+                    if cache_read_tokens:
+                        usage_payload["cache_read_input_tokens"] = cache_read_tokens
+                    if last_usage.cache_creation_input_tokens:
+                        usage_payload["cache_creation_input_tokens"] = (
+                            last_usage.cache_creation_input_tokens
                         )
 
-        if not sent_message_stop:
+                yield _encode_sse_json(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": pending_stop_reason},
+                        "usage": usage_payload,
+                    },
+                    event="message_delta",
+                )
+
             sent_message_stop = True
             yield _encode_sse_json({"type": "message_stop"}, event="message_stop")
 
@@ -2055,7 +2373,7 @@ class SDKStreamConverter(IStreamConverter):
                                 args = fc.get("args")
                                 if not isinstance(args, str):
                                     args = json.dumps(args or {}, ensure_ascii=False)
-                                
+
                                 tool_call: Dict[str, Any] = {
                                     "index": tool_call_index,
                                     "id": fc.get("id") or f"call_{uuid.uuid4().hex}",
@@ -2069,7 +2387,7 @@ class SDKStreamConverter(IStreamConverter):
                                 ts = part.get("thoughtSignature") or part.get("thought_signature")
                                 if ts:
                                     tool_call["extra_content"] = {"google": {"thought_signature": ts}}
-                                
+
                                 delta = {
                                     "tool_calls": [tool_call]
                                 }
@@ -2112,6 +2430,40 @@ class SDKStreamConverter(IStreamConverter):
         model: str,
     ) -> AsyncGenerator[bytes, None]:
         decoder = _SSEDecoder()
+        pending_tools: dict[int, dict[str, str]] = {}
+        last_tool_index: int | None = None
+
+        def resolve_tool_index(
+            raw_index: Any, position: int, tool_id: str, name: str
+        ) -> int:
+            if type(raw_index) is int:
+                return raw_index
+            if tool_id:
+                for index, tool in pending_tools.items():
+                    if tool["id"] == tool_id:
+                        return index
+
+            existing = pending_tools.get(position)
+            if existing is None:
+                return position
+            if (
+                (tool_id and existing["id"] and tool_id != existing["id"])
+                or (existing["name"] and name)
+            ):
+                return max(pending_tools) + 1
+            return last_tool_index if last_tool_index is not None else position
+
+        def flush_tool_parts() -> list[Dict[str, Any]]:
+            parts = []
+            for _, tool in sorted(pending_tools.items()):
+                if not tool["name"]:
+                    continue
+                args = _safe_json_loads(tool["arguments"] or "{}")
+                if not isinstance(args, dict):
+                    args = {"value": args}
+                parts.append({"functionCall": {"name": tool["name"], "args": args}})
+            pending_tools.clear()
+            return parts
 
         async for chunk in upstream:
             for payload in decoder.feed(chunk):
@@ -2125,11 +2477,16 @@ class SDKStreamConverter(IStreamConverter):
                     continue
 
                 choices = data.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                choice = choices[0] if isinstance(choices[0], dict) else {}
+                choice = (
+                    choices[0]
+                    if isinstance(choices, list)
+                    and choices
+                    and isinstance(choices[0], dict)
+                    else {}
+                )
                 delta = choice.get("delta", {})
                 finish_reason = choice.get("finish_reason")
+                usage = data.get("usage")
 
                 parts: list[Dict[str, Any]] = []
                 if isinstance(delta, dict):
@@ -2138,25 +2495,42 @@ class SDKStreamConverter(IStreamConverter):
                         parts.append({"text": text})
                     tool_calls = delta.get("tool_calls")
                     if isinstance(tool_calls, list):
-                        for tool_call in tool_calls:
+                        for position, tool_call in enumerate(tool_calls):
                             if not isinstance(tool_call, dict):
                                 continue
                             fn = tool_call.get("function")
-                            if not isinstance(fn, dict) or not isinstance(
-                                fn.get("name"), str
-                            ):
+                            if not isinstance(fn, dict):
                                 continue
-                            args = _safe_json_loads(fn.get("arguments"))
-                            if not isinstance(args, dict):
-                                args = {"value": args}
-                            parts.append(
-                                {
-                                    "functionCall": {
-                                        "name": fn["name"],
-                                        "args": args,
-                                    }
-                                }
+                            raw_index = tool_call.get("index")
+                            tool_id = tool_call.get("id")
+                            if not isinstance(tool_id, str):
+                                tool_id = ""
+                            name = fn.get("name")
+                            if not isinstance(name, str):
+                                name = ""
+
+                            tool_index = resolve_tool_index(
+                                raw_index, position, tool_id, name
                             )
+                            tool = pending_tools.setdefault(
+                                tool_index, {"id": "", "name": "", "arguments": ""}
+                            )
+                            if tool_id:
+                                tool["id"] = tool_id
+                            if name:
+                                tool["name"] = name
+                            arguments = fn.get("arguments")
+                            if isinstance(arguments, str):
+                                tool["arguments"] += arguments
+                            last_tool_index = tool_index
+
+                # Gemini expects a complete argument object on a function call.
+                if finish_reason:
+                    parts.extend(flush_tool_parts())
+                    last_tool_index = None
+
+                if not parts and not finish_reason and not isinstance(usage, dict):
+                    continue
 
                 gemini_chunk: Dict[str, Any] = {
                     "candidates": [
@@ -2173,7 +2547,6 @@ class SDKStreamConverter(IStreamConverter):
                 if mapped_finish_reason:
                     gemini_chunk["candidates"][0]["finishReason"] = mapped_finish_reason
 
-                usage = data.get("usage")
                 if isinstance(usage, dict):
                     gemini_chunk["usageMetadata"] = {
                         "promptTokenCount": usage.get("prompt_tokens", 0),
@@ -2186,6 +2559,15 @@ class SDKStreamConverter(IStreamConverter):
                     }
 
                 yield _encode_sse_json(gemini_chunk)
+
+        if parts := flush_tool_parts():
+            yield _encode_sse_json(
+                {
+                    "candidates": [
+                        {"content": {"role": "model", "parts": parts}, "index": 0}
+                    ]
+                }
+            )
 
     async def _generic_stream_conversion(
         self,

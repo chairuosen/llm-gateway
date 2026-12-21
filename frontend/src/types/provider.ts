@@ -25,9 +25,18 @@ export interface Provider {
   provider_options?: ProviderOptions;
   proxy_enabled?: boolean;
   proxy_url?: string; // Sanitized display
+  response_timeout_seconds: number;
   is_active: boolean;
   created_at: string;
   updated_at: string;
+}
+
+/** Provider name list item */
+export interface ProviderName {
+  id: number;
+  name: string;
+  protocol: ProtocolType;
+  is_active: boolean;
 }
 
 /** Create Provider Request */
@@ -42,6 +51,7 @@ export interface ProviderCreate {
   provider_options?: ProviderOptions;
   proxy_enabled?: boolean;
   proxy_url?: string;
+  response_timeout_seconds?: number;
   is_active?: boolean;
 }
 
@@ -57,6 +67,7 @@ export interface ProviderUpdate {
   provider_options?: ProviderOptions;
   proxy_enabled?: boolean;
   proxy_url?: string;
+  response_timeout_seconds?: number;
   is_active?: boolean;
 }
 

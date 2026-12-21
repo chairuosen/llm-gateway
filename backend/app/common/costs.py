@@ -52,8 +52,6 @@ class CostBreakdown:
     output_cost: float
     cached_input_cost: float = 0.0
     cached_output_cost: float = 0.0
-    # Anthropic-specific: cost for cache_creation_input_tokens (writing to prompt cache)
-    cache_creation_cost: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -67,9 +65,9 @@ class ResolvedBilling:
     cache_billing_enabled: bool = False
     cached_input_price: float | None = None
     cached_output_price: float | None = None
-    # Anthropic-specific: price for cache_creation_input_tokens (USD per 1M tokens)
-    # Typically ~25% more than the regular input_price (e.g. $3.75/1M vs $3/1M for claude-3-5-sonnet)
-    cache_creation_price: float | None = None
+    # Cache write (creation) price, applied to cache_creation_input_tokens.
+    # Distinct from cached_input_price which is the cache read price.
+    cache_creation_input_price: float | None = None
 
 
 def resolve_price(
@@ -126,10 +124,10 @@ def _get_tier_value(t: object, key: str):
 
 def _select_tier(
     tiers: list[object] | None, *, input_tokens: int
-) -> tuple[float, float, float | None, float | None]:
-    """Select tier and return (input_price, output_price, cached_input_price, cached_output_price)."""
+) -> tuple[float, float, float | None, float | None, float | None]:
+    """Select tier and return (input, output, cached_input, cached_output, cache_creation_input) prices."""
     if not tiers:
-        return 0.0, 0.0, None, None
+        return 0.0, 0.0, None, None, None
 
     def tier_key(t: object) -> int:
         max_tokens = _get_tier_value(t, "max_input_tokens")
@@ -146,21 +144,25 @@ def _select_tier(
         if max_tokens is None or input_tokens <= int(max_tokens):
             cached_in = _get_tier_value(t, "cached_input_price")
             cached_out = _get_tier_value(t, "cached_output_price")
+            cache_create = _get_tier_value(t, "cache_creation_input_price")
             return (
                 float(_get_tier_value(t, "input_price") or 0.0),
                 float(_get_tier_value(t, "output_price") or 0.0),
                 float(cached_in) if cached_in is not None else None,
                 float(cached_out) if cached_out is not None else None,
+                float(cache_create) if cache_create is not None else None,
             )
 
     last = sorted_tiers[-1]
     cached_in = _get_tier_value(last, "cached_input_price")
     cached_out = _get_tier_value(last, "cached_output_price")
+    cache_create = _get_tier_value(last, "cache_creation_input_price")
     return (
         float(_get_tier_value(last, "input_price") or 0.0),
         float(_get_tier_value(last, "output_price") or 0.0),
         float(cached_in) if cached_in is not None else None,
         float(cached_out) if cached_out is not None else None,
+        float(cache_create) if cache_create is not None else None,
     )
 
 
@@ -169,30 +171,25 @@ def _resolve_cache_fields(
     provider_cache_billing_enabled: Optional[bool],
     provider_cached_input_price: Optional[float],
     provider_cached_output_price: Optional[float],
-    provider_cache_creation_price: Optional[float] = None,
+    provider_cache_creation_input_price: Optional[float],
     model_cache_billing_enabled: Optional[bool],
     model_cached_input_price: Optional[float],
     model_cached_output_price: Optional[float],
-    model_cache_creation_price: Optional[float] = None,
+    model_cache_creation_input_price: Optional[float],
     is_provider_source: bool,
 ) -> tuple[bool, float | None, float | None, float | None]:
-    """Resolve cache billing fields from provider > model fallback.
-
-    Returns (enabled, cached_in_price, cached_out_price, cache_creation_price).
-    cache_creation_price is used for Anthropic's cache_creation_input_tokens
-    (writing to prompt cache, typically ~25% surcharge over regular input_price).
-    """
+    """Resolve cache billing fields from provider > model fallback."""
     if is_provider_source:
         enabled = bool(provider_cache_billing_enabled)
         cached_in = provider_cached_input_price
         cached_out = provider_cached_output_price
-        creation = provider_cache_creation_price
+        cache_create = provider_cache_creation_input_price
     else:
         enabled = bool(model_cache_billing_enabled)
         cached_in = model_cached_input_price
         cached_out = model_cached_output_price
-        creation = model_cache_creation_price
-    return enabled, cached_in, cached_out, creation
+        cache_create = model_cache_creation_input_price
+    return enabled, cached_in, cached_out, cache_create
 
 
 def resolve_billing(
@@ -207,7 +204,7 @@ def resolve_billing(
     model_cache_billing_enabled: Optional[bool] = None,
     model_cached_input_price: Optional[float] = None,
     model_cached_output_price: Optional[float] = None,
-    model_cache_creation_price: Optional[float] = None,
+    model_cache_creation_input_price: Optional[float] = None,
     provider_billing_mode: Optional[str],
     provider_per_request_price: Optional[float],
     provider_per_image_price: Optional[float] = None,
@@ -217,7 +214,7 @@ def resolve_billing(
     provider_cache_billing_enabled: Optional[bool] = None,
     provider_cached_input_price: Optional[float] = None,
     provider_cached_output_price: Optional[float] = None,
-    provider_cache_creation_price: Optional[float] = None,
+    provider_cache_creation_input_price: Optional[float] = None,
 ) -> ResolvedBilling:
     """
     Resolve effective billing config.
@@ -235,7 +232,7 @@ def resolve_billing(
         provider_cache_billing_enabled = None
         provider_cached_input_price = None
         provider_cached_output_price = None
-        provider_cache_creation_price = None
+        provider_cache_creation_input_price = None
 
     # Determine effective billing source
     if provider_billing_mode and provider_billing_mode != BILLING_MODE_INHERIT_MODEL_DEFAULT:
@@ -279,26 +276,33 @@ def resolve_billing(
         )
 
     # Resolve cache billing for token-based modes
-    cache_enabled, cached_in_price, cached_out_price, creation_price = _resolve_cache_fields(
+    cache_enabled, cached_in_price, cached_out_price, cache_create_price = _resolve_cache_fields(
         provider_cache_billing_enabled=provider_cache_billing_enabled,
         provider_cached_input_price=provider_cached_input_price,
         provider_cached_output_price=provider_cached_output_price,
-        provider_cache_creation_price=provider_cache_creation_price,
+        provider_cache_creation_input_price=provider_cache_creation_input_price,
         model_cache_billing_enabled=model_cache_billing_enabled,
         model_cached_input_price=model_cached_input_price,
         model_cached_output_price=model_cached_output_price,
-        model_cache_creation_price=model_cache_creation_price,
+        model_cache_creation_input_price=model_cache_creation_input_price,
         is_provider_source=is_provider_source if price_source is not None else False,
     )
 
     if mode == BILLING_MODE_TOKEN_TIERED:
         in_tokens = int(input_tokens or 0)
-        tier_in, tier_out, tier_cached_in, tier_cached_out = _select_tier(
-            eff_tiered_pricing, input_tokens=in_tokens
-        )
+        (
+            tier_in,
+            tier_out,
+            tier_cached_in,
+            tier_cached_out,
+            tier_cache_create,
+        ) = _select_tier(eff_tiered_pricing, input_tokens=in_tokens)
         # For tiered, per-tier cached prices override global cached prices
         eff_cached_in = tier_cached_in if tier_cached_in is not None else cached_in_price
         eff_cached_out = tier_cached_out if tier_cached_out is not None else cached_out_price
+        eff_cache_create = (
+            tier_cache_create if tier_cache_create is not None else cache_create_price
+        )
         return ResolvedBilling(
             billing_mode=mode,
             price_source=price_source,
@@ -307,7 +311,7 @@ def resolve_billing(
             cache_billing_enabled=cache_enabled,
             cached_input_price=eff_cached_in,
             cached_output_price=eff_cached_out,
-            cache_creation_price=creation_price,
+            cache_creation_input_price=eff_cache_create,
         )
 
     # Default: token_flat (legacy directional pricing supported)
@@ -325,12 +329,12 @@ def resolve_billing(
             cache_enabled = True
             cached_in_price = provider_cached_input_price
             cached_out_price = provider_cached_output_price
-            creation_price = provider_cache_creation_price
+            cache_create_price = provider_cache_creation_input_price
         elif model_cache_billing_enabled:
             cache_enabled = True
             cached_in_price = model_cached_input_price
             cached_out_price = model_cached_output_price
-            creation_price = model_cache_creation_price
+            cache_create_price = model_cache_creation_input_price
 
     return ResolvedBilling(
         billing_mode=BILLING_MODE_TOKEN_FLAT,
@@ -340,7 +344,7 @@ def resolve_billing(
         cache_billing_enabled=cache_enabled,
         cached_input_price=cached_in_price,
         cached_output_price=cached_out_price,
-        cache_creation_price=creation_price,
+        cache_creation_input_price=cache_create_price,
     )
 
 
@@ -350,12 +354,10 @@ def calculate_cost_from_billing(
     output_tokens: int | None,
     billing: ResolvedBilling,
     image_count: int | None = None,
-    # OpenAI-style: cached_input_tokens are PART OF input_tokens (split billing)
     cached_input_tokens: int | None = None,
     cached_output_tokens: int | None = None,
-    # Anthropic-style: these are SEPARATE FROM input_tokens (additive billing)
-    cache_read_tokens: int | None = None,
-    cache_creation_tokens: int | None = None,
+    cache_creation_input_tokens: int | None = None,
+    cache_tokens_separate: bool = False,
 ) -> CostBreakdown:
     if billing.billing_mode == BILLING_MODE_PER_REQUEST:
         total = _q4(_to_decimal(billing.per_request_price))
@@ -376,10 +378,34 @@ def calculate_cost_from_billing(
         cached_output_tokens=cached_output_tokens,
         cached_input_price=billing.cached_input_price,
         cached_output_price=billing.cached_output_price,
-        cache_read_tokens=cache_read_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_creation_price=billing.cache_creation_price,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_creation_input_price=billing.cache_creation_input_price,
+        cache_tokens_separate=cache_tokens_separate,
     )
+
+
+def estimate_input_cost_from_billing(
+    *,
+    input_tokens: int | None,
+    billing: ResolvedBilling,
+    image_count: int | None = None,
+) -> Decimal:
+    """
+    Estimate selection cost without accounting rounding.
+
+    This is used by routing strategies to compare candidates. It intentionally keeps
+    higher precision than persisted/request log cost accounting so very small requests
+    do not collapse into the same 4-decimal rounded value.
+    """
+    if billing.billing_mode == BILLING_MODE_PER_REQUEST:
+        return _to_decimal(billing.per_request_price)
+
+    if billing.billing_mode == BILLING_MODE_PER_IMAGE:
+        n = max(int(image_count or 1), 1)
+        return _to_decimal(billing.per_image_price) * Decimal(n)
+
+    in_tokens = int(input_tokens or 0)
+    return (Decimal(in_tokens) / _ONE_MILLION) * _to_decimal(billing.input_price)
 
 
 def calculate_cost(
@@ -389,73 +415,71 @@ def calculate_cost(
     input_price: float,
     output_price: float,
     cache_billing_enabled: bool = False,
-    # OpenAI-style: cached_input_tokens are PART OF input_tokens (split billing).
-    # The gateway subtracts these from input_tokens and bills each portion at its rate.
     cached_input_tokens: int | None = None,
     cached_output_tokens: int | None = None,
     cached_input_price: float | None = None,
     cached_output_price: float | None = None,
-    # Anthropic-style: these are SEPARATE FROM (not included in) input_tokens.
-    # cache_read_tokens: tokens read from prompt cache, billed at cached_input_price.
-    # cache_creation_tokens: tokens written to prompt cache, billed at cache_creation_price
-    #   (typically ~25% surcharge, e.g. $3.75/1M vs $3/1M for claude-3-5-sonnet).
-    cache_read_tokens: int | None = None,
-    cache_creation_tokens: int | None = None,
-    cache_creation_price: float | None = None,
+    cache_creation_input_tokens: int | None = None,
+    cache_creation_input_price: float | None = None,
+    cache_tokens_separate: bool = False,
 ) -> CostBreakdown:
     in_tokens = int(input_tokens or 0)
     out_tokens = int(output_tokens or 0)
 
     cached_in_cost = Decimal("0")
     cached_out_cost = Decimal("0")
-    cache_creation_cost_val = Decimal("0")
+    create_cost = Decimal("0")
 
-    has_cache = cache_billing_enabled and (
-        cached_input_tokens or cached_output_tokens
-        or cache_read_tokens or cache_creation_tokens
-    )
-    if has_cache:
-        # Effective prices (fall back to regular price if not configured)
-        # cached_input_price → UI "Cache Write Price" → used for OpenAI cached_tokens and Anthropic cache_creation
-        # cached_output_price → UI "Cache Read Price"  → used for Anthropic cache_read_tokens
+    if cache_billing_enabled and (
+        cached_input_tokens or cached_output_tokens or cache_creation_input_tokens
+    ):
+        # Split input tokens: read-cached + write-creation + non-cached.
+        # cache_tokens_separate remains for older Anthropic-style callers where
+        # input_tokens is the uncached count instead of the total prompt count.
+        if cache_tokens_separate:
+            c_in = int(cached_input_tokens or 0)
+            c_create = int(cache_creation_input_tokens or 0)
+            non_cached_in = max(in_tokens, 0)
+        else:
+            c_in = min(int(cached_input_tokens or 0), in_tokens)
+            c_create = min(int(cache_creation_input_tokens or 0), in_tokens)
+            # If both read and write are present, scale down proportionally so the
+            # combined cached/write tokens do not exceed in_tokens. This keeps the
+            # test_cached_exceeds_input behavior intact (single-side cap) and only
+            # kicks in when both sides are non-trivial.
+            total_cached = c_in + c_create
+            if total_cached > in_tokens:
+                scale = Decimal(in_tokens) / Decimal(total_cached)
+                c_in = int(Decimal(c_in) * scale)
+                c_create = int(Decimal(c_create) * scale)
+            non_cached_in = max(in_tokens - c_in - c_create, 0)
+        # Effective cached input price: fall back to input_price if not set
         eff_cached_in_price = cached_input_price if cached_input_price is not None else input_price
-        eff_cached_out_price = cached_output_price if cached_output_price is not None else output_price
-
-        # OpenAI-style: cached_input_tokens are PART OF input_tokens (split billing)
-        c_in = min(int(cached_input_tokens or 0), in_tokens)
-        non_cached_in = max(in_tokens - c_in, 0)
         cached_in_cost = _q4(
             (Decimal(c_in) / _ONE_MILLION) * _to_decimal(eff_cached_in_price)
         )
+
+        # Cache write (creation) tokens are billed separately at cache_creation_input_price,
+        # falling back to cached_input_price (cache read price) and finally to input_price.
+        if cache_creation_input_price is not None:
+            eff_create_price = cache_creation_input_price
+        elif cached_input_price is not None:
+            eff_create_price = cached_input_price
+        else:
+            eff_create_price = input_price
+        create_cost = _q4(
+            (Decimal(c_create) / _ONE_MILLION) * _to_decimal(eff_create_price)
+        )
+
         regular_in_cost = _q4(
             (Decimal(non_cached_in) / _ONE_MILLION) * _to_decimal(input_price)
         )
-        input_cost = _q4(regular_in_cost + cached_in_cost)
+        input_cost = _q4(regular_in_cost + cached_in_cost + create_cost)
 
-        # Anthropic-style: cache_read_tokens are SEPARATE FROM input_tokens (additive)
-        # Billed at cached_output_price (UI label: "Cache Read Price").
-        if cache_read_tokens:
-            c_read = int(cache_read_tokens)
-            read_cost = _q4(
-                (Decimal(c_read) / _ONE_MILLION) * _to_decimal(eff_cached_out_price)
-            )
-            cached_in_cost = _q4(cached_in_cost + read_cost)
-            input_cost = _q4(input_cost + read_cost)
-
-        # Anthropic-style: cache_creation_tokens are SEPARATE FROM input_tokens (additive)
-        # Billed at cached_input_price (UI label: "Cache Write Price").
-        # Falls back to cache_creation_price if set, then to input_price.
-        eff_creation_price = cache_creation_price if cache_creation_price is not None else eff_cached_in_price
-        if cache_creation_tokens:
-            c_create = int(cache_creation_tokens)
-            cache_creation_cost_val = _q4(
-                (Decimal(c_create) / _ONE_MILLION) * _to_decimal(eff_creation_price)
-            )
-            input_cost = _q4(input_cost + cache_creation_cost_val)
-
-        # Output token split (applies to both OpenAI and Anthropic)
+        # Split output tokens
         c_out = min(int(cached_output_tokens or 0), out_tokens)
         non_cached_out = max(out_tokens - c_out, 0)
+        eff_cached_out_price = cached_output_price if cached_output_price is not None else output_price
         cached_out_cost = _q4(
             (Decimal(c_out) / _ONE_MILLION) * _to_decimal(eff_cached_out_price)
         )
@@ -473,7 +497,6 @@ def calculate_cost(
         total_cost=float(total_cost),
         input_cost=float(input_cost),
         output_cost=float(output_cost),
-        cached_input_cost=float(cached_in_cost),
+        cached_input_cost=float(cached_in_cost + create_cost),
         cached_output_cost=float(cached_out_cost),
-        cache_creation_cost=float(cache_creation_cost_val),
     )

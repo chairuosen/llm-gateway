@@ -6,7 +6,8 @@ Provides CRUD endpoints for Model Mappings and Model-Provider Mappings.
 
 import json
 import time
-from typing import Any, Optional
+from contextlib import aclosing
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
@@ -19,10 +20,10 @@ from app.api.deps import (
     require_admin_auth,
 )
 from app.common.errors import AppError
-from app.services.retry_handler import circuit_breaker
 from app.common.provider_protocols import (
     ANTHROPIC_PROTOCOL,
     GEMINI_PROTOCOL,
+    JEV_PROTOCOL,
     OPENAI_RESPONSES_PROTOCOL,
     resolve_implementation_protocol,
 )
@@ -39,6 +40,7 @@ from app.domain.model import (
     ModelMappingUpdate,
     ModelMatchProviderResponse,
     ModelMatchRequest,
+    ModelAliasTarget,
 )
 
 router = APIRouter(
@@ -146,6 +148,23 @@ def _build_test_payload(
             implementation,
         )
 
+    if implementation == JEV_PROTOCOL:
+        # Jev has no streaming mode; the stream flag is intentionally ignored.
+        return (
+            "/v1/systemone",
+            {
+                "model": requested_model,
+                "state": "hello",
+                "questions": {
+                    "is_greeting": {
+                        "type": "noul",
+                        "instructions": "Is this a greeting?",
+                    }
+                },
+            },
+            implementation,
+        )
+
     return (
         "/v1/chat/completions",
         {
@@ -222,6 +241,11 @@ def _extract_text_from_response(body: Any, implementation: str) -> str:
         text = body.get("output_text")
         if isinstance(text, str):
             return text
+
+    if implementation == JEV_PROTOCOL:
+        answers = body.get("answers")
+        if answers is not None:
+            return json.dumps(answers, ensure_ascii=False)
 
     if implementation == GEMINI_PROTOCOL:
         candidates = body.get("candidates")
@@ -343,35 +367,6 @@ async def _collect_stream_text(
 # ============ Model Mapping Endpoints ============
 
 
-@router.post("/circuit-breaker/reset", dependencies=[Depends(require_admin_auth)])
-async def reset_circuit_breaker():
-    """Reset all circuit breaker states (in-process singleton)."""
-    circuit_breaker.reset()
-    return {"ok": True, "message": "All circuit breaker states have been reset"}
-
-
-
-@router.post("/circuit-breaker/open/mapping/{mapping_id}", dependencies=[Depends(require_admin_auth)])
-async def open_circuit_breaker_mapping(mapping_id: int):
-    """Force-open circuit breaker for a specific provider mapping."""
-    key = f"mapping:{mapping_id}"
-    circuit_breaker.force_open_key(key)
-    return {"ok": True, "key": key}
-
-@router.get("/circuit-breaker/states", dependencies=[Depends(require_admin_auth)])
-async def get_circuit_breaker_states():
-    """Get snapshot of all current circuit breaker states."""
-    return circuit_breaker.get_states_snapshot()
-
-
-@router.post("/circuit-breaker/reset/mapping/{mapping_id}", dependencies=[Depends(require_admin_auth)])
-async def reset_circuit_breaker_mapping(mapping_id: int):
-    """Reset circuit breaker state for a specific provider mapping."""
-    key = f"mapping:{mapping_id}"
-    existed = circuit_breaker.reset_by_key(key)
-    return {"ok": True, "existed": existed, "key": key}
-
-
 @router.get("/models/export", response_model=list[ModelExport])
 async def export_models(
     service: ModelServiceDep,
@@ -410,6 +405,9 @@ async def list_models(
     ),
     model_type: Optional[str] = Query(None, description="Filter by model type"),
     strategy: Optional[str] = Query(None, description="Filter by strategy"),
+    sort_by: Optional[Literal["requested_model_asc", "requested_model_desc"]] = Query(
+        None, description="Sort by model fields"
+    ),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=1000, description="Items per page"),
 ):
@@ -425,6 +423,7 @@ async def list_models(
             target_model_name=target_model_name,
             model_type=model_type,
             strategy=strategy,
+            sort_by=sort_by,
         )
         return PaginatedModelResponse(
             items=items,
@@ -434,6 +433,12 @@ async def list_models(
         )
     except AppError as e:
         return JSONResponse(content=e.to_dict(), status_code=e.status_code)
+
+
+@router.get("/models/alias-targets", response_model=list[ModelAliasTarget])
+async def list_alias_targets(service: ModelServiceDep):
+    """Get every concrete model using a lightweight projection."""
+    return await service.get_alias_targets()
 
 
 @router.get("/models/stats", response_model=list[ModelStats])
@@ -514,7 +519,10 @@ async def test_model(
         )
         headers: dict[str, str] = {}
 
-        if data.stream:
+        # Jev has no streaming mode; always use the non-streaming path.
+        is_stream = data.stream and implementation != JEV_PROTOCOL
+
+        if is_stream:
             start = time.monotonic()
             (
                 initial_response,
@@ -522,19 +530,22 @@ async def test_model(
                 _log_info,
             ) = await service.process_request_stream(
                 api_key_id=None,
+                admin_model_test=True,
                 api_key_name=None,
                 request_protocol=data.protocol,
                 path=path,
+                request_url=path,
                 method="POST",
                 headers=headers,
                 body=body,
                 force_provider_id=data.provider_id,
             )
-            content = await _collect_stream_text(
-                stream=stream_gen,
-                implementation=implementation,
-                requested_model=requested_model,
-            )
+            async with aclosing(stream_gen):
+                content = await _collect_stream_text(
+                    stream=stream_gen,
+                    implementation=implementation,
+                    requested_model=requested_model,
+                )
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if not content and initial_response.error:
                 content = initial_response.error
@@ -551,9 +562,11 @@ async def test_model(
         start = time.monotonic()
         response, _log_info = await service.process_request(
             api_key_id=None,
+            admin_model_test=True,
             api_key_name=None,
             request_protocol=data.protocol,
             path=path,
+            request_url=path,
             method="POST",
             headers=headers,
             body=body,
@@ -725,8 +738,8 @@ async def bulk_reorder_model_providers(
             await service.update_provider_mapping(
                 item.id, ModelMappingProviderUpdate(priority=item.priority)
             )
-        except AppError:
-            pass
+        except AppError as error:
+            return JSONResponse(content=error.to_dict(), status_code=error.status_code)
     return {"ok": True, "updated": len(data.items)}
 
 

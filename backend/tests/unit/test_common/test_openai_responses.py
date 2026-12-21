@@ -46,7 +46,19 @@ def test_responses_request_to_chat_completions_content_blocks():
     assert chat["messages"][0]["content"] == "hi"
 
 
-def test_chat_completions_request_to_responses_system_and_user():
+def test_responses_request_developer_role_normalized_to_system():
+    chat = responses_request_to_chat_completions(
+        {
+            "model": "gpt-4o-mini",
+            "input": [
+                {"role": "developer", "content": "You are a coding assistant"},
+                {"role": "user", "content": "hello"},
+            ],
+        }
+    )
+    assert chat["messages"][0]["role"] == "system"
+    assert chat["messages"][0]["content"] == "You are a coding assistant"
+    assert chat["messages"][1]["role"] == "user"
     responses = chat_completions_request_to_responses(
         {
             "model": "gpt-4o-mini",
@@ -61,6 +73,51 @@ def test_chat_completions_request_to_responses_system_and_user():
     assert responses["input"][0]["role"] == "user"
     assert responses["input"][0]["content"][0]["type"] == "input_text"
     assert responses["max_output_tokens"] == 42
+
+
+def test_chat_completions_request_to_responses_preserves_reasoning():
+    responses = chat_completions_request_to_responses(
+        {
+            "model": "gpt-5-mini",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning": {"effort": "minimal"},
+        }
+    )
+
+    assert responses["reasoning"] == {"effort": "minimal"}
+    assert "thinking" not in responses
+    assert "output_config" not in responses
+
+
+def test_responses_request_to_chat_completions_preserves_reasoning():
+    chat = responses_request_to_chat_completions(
+        {
+            "model": "gpt-5-mini",
+            "input": "hello",
+            "reasoning": {"effort": "xhigh"},
+        }
+    )
+
+    assert chat["reasoning_effort"] == "xhigh"
+    assert "reasoning" not in chat
+    assert "thinking" not in chat
+    assert "output_config" not in chat
+
+
+def test_responses_request_to_chat_completions_maps_anthropic_reasoning_fields():
+    chat = responses_request_to_chat_completions(
+        {
+            "model": "gpt-5-mini",
+            "input": "hello",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"},
+        }
+    )
+
+    assert chat["reasoning_effort"] == "xhigh"
+    assert "reasoning" not in chat
+    assert "thinking" not in chat
+    assert "output_config" not in chat
 
 
 def test_chat_completion_to_responses_response_usage_mapping():
@@ -142,13 +199,33 @@ async def test_chat_completions_sse_to_responses_sse_text_delta():
     first = json.loads(payloads[0])
     assert first["type"] == "response.created"
 
-    delta1 = json.loads(payloads[1])
-    delta2 = json.loads(payloads[2])
+    item_added = json.loads(payloads[1])
+    assert item_added["type"] == "response.output_item.added"
+    assert item_added["item"]["type"] == "message"
+
+    content_part_added = json.loads(payloads[2])
+    assert content_part_added["type"] == "response.content_part.added"
+    assert content_part_added["part"]["type"] == "output_text"
+
+    delta1 = json.loads(payloads[3])
+    delta2 = json.loads(payloads[4])
     assert delta1["type"] == "response.output_text.delta"
     assert delta2["type"] == "response.output_text.delta"
     assert delta1["delta"] + delta2["delta"] == "Hello"
 
-    completed = json.loads(payloads[3])
+    text_done = json.loads(payloads[5])
+    assert text_done["type"] == "response.output_text.done"
+    assert text_done["text"] == "Hello"
+
+    content_part_done = json.loads(payloads[6])
+    assert content_part_done["type"] == "response.content_part.done"
+    assert content_part_done["part"]["text"] == "Hello"
+
+    output_item_done = json.loads(payloads[7])
+    assert output_item_done["type"] == "response.output_item.done"
+    assert output_item_done["item"]["content"][0]["text"] == "Hello"
+
+    completed = json.loads(payloads[8])
     assert completed["type"] == "response.completed"
     assert completed["response"]["output"][0]["content"][0]["text"] == "Hello"
 
@@ -220,3 +297,61 @@ def test_responses_request_to_chat_completions_strips_stream_options():
     assert "stream_options" not in chat
     assert chat["stream"] is True
     assert chat["temperature"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_sse_to_responses_sse_tool_calls():
+    async def upstream():
+        yield (
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}\n\n'
+        )
+        yield (
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":""}}]},"finish_reason":null}]}\n\n'
+        )
+        yield (
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"cmd\\":"}}]},"finish_reason":null}]}\n\n'
+        )
+        yield (
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"ls\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+        )
+        yield b"data: [DONE]\n\n"
+
+    decoder = SSEDecoder()
+    events: list[dict] = []
+    async for chunk in chat_completions_sse_to_responses_sse(
+        upstream=upstream(), model="m"
+    ):
+        events.extend(json.loads(p) for p in decoder.feed(chunk) if p)
+
+    types = [e["type"] for e in events]
+    assert "response.function_call_arguments.delta" in types
+    done = [e for e in events if e["type"] == "response.function_call_arguments.done"]
+    assert done[0]["arguments"] == '{"cmd":"ls"}'
+
+    completed = events[-1]
+    assert completed["type"] == "response.completed"
+    output = completed["response"]["output"]
+    assert [item["type"] for item in output] == ["message", "function_call"]
+    assert output[1]["call_id"] == "call_1"
+    assert output[1]["name"] == "shell"
+    assert output[1]["arguments"] == '{"cmd":"ls"}'
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_sse_to_responses_sse_tool_call_only_has_no_empty_message():
+    async def upstream():
+        yield (
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}\n\n'
+        )
+        yield b"data: [DONE]\n\n"
+
+    decoder = SSEDecoder()
+    events: list[dict] = []
+    async for chunk in chat_completions_sse_to_responses_sse(
+        upstream=upstream(), model="m"
+    ):
+        events.extend(json.loads(p) for p in decoder.feed(chunk) if p)
+
+    output = events[-1]["response"]["output"]
+    assert [item["type"] for item in output] == ["function_call"]
+    assert events[1]["output_index"] == 0

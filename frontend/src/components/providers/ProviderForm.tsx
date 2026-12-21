@@ -6,7 +6,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { useForm } from 'react-hook-form';
+import { useForm, useWatch } from 'react-hook-form';
 import { useTranslations } from 'next-intl';
 import { CircleHelp, Plus, Trash2 } from 'lucide-react';
 import {
@@ -28,6 +28,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { AdvancedSection } from '@/components/ui/advanced-section';
 import {
   Tooltip,
   TooltipContent,
@@ -61,6 +62,7 @@ interface FormData {
   base_url: string;
   protocol: ProtocolType;
   api_key: string;
+  response_timeout_seconds: number;
   is_active: boolean;
   proxy_enabled: boolean;
   proxy_url: string;
@@ -95,7 +97,7 @@ export function ProviderForm({
     handleSubmit,
     reset,
     setValue,
-    watch,
+    control,
     formState: { errors },
   } = useForm<FormData>({
     defaultValues: {
@@ -104,6 +106,7 @@ export function ProviderForm({
       base_url: '',
       protocol: 'openai',
       api_key: '',
+      response_timeout_seconds: 1800,
       is_active: true,
       proxy_enabled: false,
       proxy_url: '',
@@ -112,11 +115,11 @@ export function ProviderForm({
   });
 
   // Watch form values
-  const protocol = watch('protocol');
-  const baseUrl = watch('base_url');
-  const isActive = watch('is_active');
-  const proxyEnabled = watch('proxy_enabled');
-  const noSuffix = watch('no_suffix');
+  const protocol = useWatch({ control, name: 'protocol' });
+  const baseUrl = useWatch({ control, name: 'base_url' });
+  const isActive = useWatch({ control, name: 'is_active' });
+  const proxyEnabled = useWatch({ control, name: 'proxy_enabled' });
+  const noSuffix = useWatch({ control, name: 'no_suffix' });
   const { configs: protocolConfigs } = useProviderProtocolConfigs();
   const protocolConfig = getProviderProtocolConfig(protocol, protocolConfigs);
   
@@ -126,7 +129,15 @@ export function ProviderForm({
   const [defaultParameters, setDefaultParameters] = useState<
     { key: string; value: string }[]
   >([]);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const userHasEditedBaseUrl = useRef(false);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setAdvancedOpen(false);
+    }
+    onOpenChange(nextOpen);
+  };
 
   // Add header
   const addHeader = () => {
@@ -218,6 +229,7 @@ export function ProviderForm({
         base_url: provider.base_url,
         protocol: provider.protocol,
         api_key: '', // API Key not echoed
+        response_timeout_seconds: provider.response_timeout_seconds ?? 1800,
         is_active: provider.is_active,
         proxy_enabled: provider.proxy_enabled ?? false,
         proxy_url: '',
@@ -226,9 +238,10 @@ export function ProviderForm({
       // In edit mode, treat base_url as user-edited if it differs from the protocol default
       const defaultUrl = getProviderProtocolConfig(provider.protocol, protocolConfigs)?.base_url;
       userHasEditedBaseUrl.current = !!defaultUrl && provider.base_url !== defaultUrl;
-      
+
       // Fill extra headers
       if (provider.extra_headers) {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         setExtraHeaders(
           Object.entries(provider.extra_headers).map(([key, value]) => ({
             key,
@@ -272,6 +285,7 @@ export function ProviderForm({
         base_url: '',
         protocol: 'openai',
         api_key: '',
+        response_timeout_seconds: 1800,
         is_active: true,
         proxy_enabled: false,
         proxy_url: '',
@@ -280,19 +294,16 @@ export function ProviderForm({
       userHasEditedBaseUrl.current = false;
       setExtraHeaders([]);
       setExtraQueryParams([]);
-      setDefaultParameters(
-        protocol === 'anthropic'
-          ? [{ key: 'max_tokens', value: '4096' }]
-          : []
-      );
+      setDefaultParameters([]);
     }
-  }, [provider, reset]);
+  }, [protocolConfigs, provider, reset]);
 
   useEffect(() => {
     if (provider) return;
     if (defaultParameters.length > 0) return;
     if (protocol !== 'anthropic') return;
-    setDefaultParameters([{ key: 'max_tokens', value: '4096' }]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setDefaultParameters([{ key: 'max_tokens', value: '16384' }]);
   }, [provider, protocol, defaultParameters.length]);
 
   // Auto-fill base_url when protocol changes — only if user hasn't manually customised it.
@@ -346,6 +357,7 @@ export function ProviderForm({
       }
     });
 
+    const shouldIncludeHeaders = isEdit || Object.keys(headers).length > 0;
     const shouldIncludeOptions =
       data.no_suffix || !!provider?.provider_options?.no_suffix || Object.keys(params).length > 0;
 
@@ -355,9 +367,10 @@ export function ProviderForm({
       remark: data.remark,
       base_url: data.base_url,
       protocol: data.protocol,
+      response_timeout_seconds: Number(data.response_timeout_seconds) || 1800,
       is_active: data.is_active,
-      extra_headers: Object.keys(headers).length > 0 ? headers : undefined,
-      extra_query_params: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+      extra_query_params: queryParams,
+      extra_headers: shouldIncludeHeaders ? headers : undefined,
       provider_options: shouldIncludeOptions
         ? {
             default_parameters: Object.keys(params).length > 0 ? params : undefined,
@@ -375,17 +388,22 @@ export function ProviderForm({
       submitData.proxy_url = data.proxy_url;
     }
     
+    setAdvancedOpen(false);
     onSubmit(submitData);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent className="sm:max-w-[500px] max-h-[90vh] flex flex-col gap-4">
         <DialogHeader>
           <DialogTitle>{isEdit ? t('form.title.edit') : t('form.title.new')}</DialogTitle>
         </DialogHeader>
-        
-        <form onSubmit={handleSubmit(onFormSubmit)} className="space-y-4">
+
+        <form
+          id="provider-form"
+          onSubmit={handleSubmit(onFormSubmit)}
+          className="flex-1 min-h-0 space-y-4 overflow-y-auto -mr-1 pr-1"
+        >
           {/* Name */}
           <div className="space-y-2">
             <Label htmlFor="name">
@@ -499,56 +517,63 @@ export function ProviderForm({
             />
           </div>
 
-          {/* Extra Headers */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label>{t('form.extraHeaders.label')}</Label>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={addHeader}
-                className="h-8 px-2"
-              >
-                <Plus className="mr-1 h-3 w-3" suppressHydrationWarning />
-                {t('form.extraHeaders.add')}
-              </Button>
-            </div>
-            
-            {extraHeaders.length === 0 && (
-              <p className="text-xs text-muted-foreground">
-                {t('form.extraHeaders.empty')}
-              </p>
-            )}
+          {/* Advanced (collapsed by default) */}
+          <AdvancedSection
+            label={t('form.advanced.label')}
+            open={advancedOpen}
+            onOpenChange={setAdvancedOpen}
+            contentClassName="space-y-4"
+          >
+            {/* Extra Headers */}
+            <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label>{t('form.extraHeaders.label')}</Label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={addHeader}
+                      className="h-8 px-2"
+                    >
+                      <Plus className="mr-1 h-3 w-3" suppressHydrationWarning />
+                      {t('form.extraHeaders.add')}
+                    </Button>
+                  </div>
 
-            <div className="space-y-2 max-h-[200px] overflow-y-auto">
-              {extraHeaders.map((header, index) => (
-                <div key={index} className="flex items-center gap-2">
-                  <Input
-                    placeholder={t('form.extraHeaders.keyPlaceholder')}
-                    value={header.key}
-                    onChange={(e) => updateHeader(index, 'key', e.target.value)}
-                    className="flex-1"
-                  />
-                  <Input
-                    placeholder={t('form.extraHeaders.valuePlaceholder')}
-                    value={header.value}
-                    onChange={(e) => updateHeader(index, 'value', e.target.value)}
-                    className="flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => removeHeader(index)}
-                    className="h-9 w-9 text-destructive hover:text-destructive/90"
-                  >
-                    <Trash2 className="h-4 w-4" suppressHydrationWarning />
-                  </Button>
+                  {extraHeaders.length === 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {t('form.extraHeaders.empty')}
+                    </p>
+                  )}
+
+                  <div className="space-y-2 max-h-[200px] overflow-y-auto">
+                    {extraHeaders.map((header, index) => (
+                      <div key={index} className="flex items-center gap-2">
+                        <Input
+                          placeholder={t('form.extraHeaders.keyPlaceholder')}
+                          value={header.key}
+                          onChange={(e) => updateHeader(index, 'key', e.target.value)}
+                          className="flex-1"
+                        />
+                        <Input
+                          placeholder={t('form.extraHeaders.valuePlaceholder')}
+                          value={header.value}
+                          onChange={(e) => updateHeader(index, 'value', e.target.value)}
+                          className="flex-1"
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => removeHeader(index)}
+                          className="h-9 w-9 text-destructive hover:text-destructive/90"
+                        >
+                          <Trash2 className="h-4 w-4" suppressHydrationWarning />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              ))}
-            </div>
-          </div>
 
           {/* Extra Query Params */}
           <div className="space-y-2">
@@ -601,131 +626,168 @@ export function ProviderForm({
             </div>
           </div>
 
-          {/* Default Parameters */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label>{t('form.defaultParams.label')}</Label>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={addDefaultParameter}
-                className="h-8 px-2"
-              >
-                <Plus className="mr-1 h-3 w-3" suppressHydrationWarning />
-                {t('form.defaultParams.add')}
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {t('form.defaultParams.helpApply')}
-            </p>
-            <p className="text-xs text-muted-foreground">
-              {t('form.defaultParams.helpNumeric')}
-            </p>
+                {/* Default Parameters */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label>{t('form.defaultParams.label')}</Label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={addDefaultParameter}
+                      className="h-8 px-2"
+                    >
+                      <Plus className="mr-1 h-3 w-3" suppressHydrationWarning />
+                      {t('form.defaultParams.add')}
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t('form.defaultParams.helpApply')}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t('form.defaultParams.helpNumeric')}
+                  </p>
 
-            {defaultParameters.length === 0 && (
-              <p className="text-xs text-muted-foreground">
-                {t('form.defaultParams.empty')}
-              </p>
-            )}
+                  {defaultParameters.length === 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {t('form.defaultParams.empty')}
+                    </p>
+                  )}
 
-            <div className="space-y-2 max-h-[200px] overflow-y-auto">
-              {defaultParameters.map((param, index) => (
-                <div key={index} className="flex items-center gap-2">
-                  <Select
-                    value={param.key}
-                    onValueChange={(value: string) =>
-                      updateDefaultParameter(index, 'key', value)
-                    }
-                  >
-                    <SelectTrigger className="flex-1">
-                      <SelectValue placeholder={t('form.defaultParams.selectKey')} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {DEFAULT_PARAMETER_OPTIONS.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Input
-                    type="number"
-                    placeholder={t('form.defaultParams.valuePlaceholder')}
-                    value={param.value}
-                    onChange={(e) =>
-                      updateDefaultParameter(index, 'value', e.target.value)
-                    }
-                    className="flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => removeDefaultParameter(index)}
-                    className="h-9 w-9 text-destructive hover:text-destructive/90"
-                  >
-                    <Trash2 className="h-4 w-4" suppressHydrationWarning />
-                  </Button>
+                  <div className="space-y-2 max-h-[200px] overflow-y-auto">
+                    {defaultParameters.map((param, index) => (
+                      <div key={index} className="flex items-center gap-2">
+                        <Select
+                          value={param.key}
+                          onValueChange={(value: string) =>
+                            updateDefaultParameter(index, 'key', value)
+                          }
+                        >
+                          <SelectTrigger className="flex-1">
+                            <SelectValue placeholder={t('form.defaultParams.selectKey')} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {DEFAULT_PARAMETER_OPTIONS.map((option) => (
+                              <SelectItem key={option.value} value={option.value}>
+                                {option.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Input
+                          type="number"
+                          placeholder={t('form.defaultParams.valuePlaceholder')}
+                          value={param.value}
+                          onChange={(e) =>
+                            updateDefaultParameter(index, 'value', e.target.value)
+                          }
+                          className="flex-1"
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => removeDefaultParameter(index)}
+                          className="h-9 w-9 text-destructive hover:text-destructive/90"
+                        >
+                          <Trash2 className="h-4 w-4" suppressHydrationWarning />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              ))}
-            </div>
-          </div>
 
-          {/* Proxy Configuration */}
-          <div className="space-y-3 rounded-md border border-border p-3">
-            <div className="flex items-center justify-between">
-              <Label htmlFor="proxy_enabled">{t('form.proxy.label')}</Label>
+                {/* Response Timeout */}
+                <div className="space-y-2">
+                  <Label htmlFor="response_timeout_seconds">
+                    {t('form.responseTimeout.label')} <span className="text-destructive">*</span>
+                  </Label>
+                  <Input
+                    id="response_timeout_seconds"
+                    type="number"
+                    min={1}
+                    step={1}
+                    placeholder="1800"
+                    {...register('response_timeout_seconds', {
+                      valueAsNumber: true,
+                      required: t('form.responseTimeout.required'),
+                      min: {
+                        value: 1,
+                        message: t('form.responseTimeout.min'),
+                      },
+                    })}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {t('form.responseTimeout.help')}
+                  </p>
+                  {errors.response_timeout_seconds && (
+                    <p className="text-sm text-destructive">
+                      {errors.response_timeout_seconds.message}
+                    </p>
+                  )}
+                </div>
+
+                {/* Proxy Configuration */}
+                <div className="space-y-3 rounded-md border border-border p-3">
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="proxy_enabled">{t('form.proxy.label')}</Label>
+                    <Switch
+                      id="proxy_enabled"
+                      checked={proxyEnabled}
+                      onCheckedChange={(checked) => setValue('proxy_enabled', checked)}
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t('form.proxy.help')}
+                  </p>
+
+                  {proxyEnabled && (
+                    <div className="space-y-4">
+                      <div className="space-y-2">
+                        <Label htmlFor="proxy_url">{t('form.proxy.urlLabel')}</Label>
+                        <Input
+                          id="proxy_url"
+                          placeholder={
+                            isEdit ? t('form.proxy.urlPlaceholderEdit') : t('form.proxy.urlPlaceholderNew')
+                          }
+                          {...register('proxy_url')}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+            {/* Status */}
+            <div className="flex items-start justify-between gap-6 border-t border-border pt-4">
+              <div className="space-y-1">
+                <Label htmlFor="is_active">{t('form.status.label')}</Label>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t('form.status.help')}
+                </p>
+              </div>
               <Switch
-                id="proxy_enabled"
-                checked={proxyEnabled}
-                onCheckedChange={(checked) => setValue('proxy_enabled', checked)}
+                id="is_active"
+                className="mt-0.5"
+                checked={isActive}
+                onCheckedChange={(checked) => setValue('is_active', checked)}
               />
             </div>
-            <p className="text-xs text-muted-foreground">
-              {t('form.proxy.help')}
-            </p>
-
-            {proxyEnabled && (
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <Label htmlFor="proxy_url">{t('form.proxy.urlLabel')}</Label>
-                  <Input
-                    id="proxy_url"
-                    placeholder={
-                      isEdit ? t('form.proxy.urlPlaceholderEdit') : t('form.proxy.urlPlaceholderNew')
-                    }
-                    {...register('proxy_url')}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Status */}
-          <div className="flex items-center justify-between">
-            <Label htmlFor="is_active">{t('form.status.label')}</Label>
-            <Switch
-              id="is_active"
-              checked={isActive}
-              onCheckedChange={(checked) => setValue('is_active', checked)}
-            />
-          </div>
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              disabled={loading}
-            >
-              {t('form.actions.cancel')}
-            </Button>
-            <Button type="submit" disabled={loading}>
-              {loading ? t('form.actions.saving') : t('form.actions.save')}
-            </Button>
-          </DialogFooter>
+          </AdvancedSection>
         </form>
+
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => handleOpenChange(false)}
+            disabled={loading}
+          >
+            {t('form.actions.cancel')}
+          </Button>
+          <Button type="submit" form="provider-form" disabled={loading}>
+            {loading ? t('form.actions.saving') : t('form.actions.save')}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

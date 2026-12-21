@@ -8,10 +8,18 @@ Implements a factory pattern for converter instantiation.
 from __future__ import annotations
 
 import logging
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Callable, Dict, Optional, Tuple, Type
+
+from app.common.reasoning import (
+    ANTHROPIC_THINKING_STYLE_OPTION,
+    normalize_reasoning_for_anthropic,
+    normalize_reasoning_for_openai,
+)
 
 from .base import (
     ConversionResult,
+    DEFAULT_MAX_TOKENS,
     IProtocolAdapter,
     IRequestConverter,
     IResponseConverter,
@@ -320,8 +328,11 @@ class ProtocolConverterManager:
                 target_protocol=target_protocol.value,
             )
 
-        async for chunk in converter.convert(upstream, model, options=options):
-            yield chunk
+        async with aclosing(
+            converter.convert(upstream, model, options=options)
+        ) as converted:
+            async for chunk in converted:
+                yield chunk
 
     def _identity_request_conversion(
         self,
@@ -342,12 +353,24 @@ class ProtocolConverterManager:
         from typing import List
 
         new_body = copy.deepcopy(body)
+
+        # Jev is a pure pass-through protocol: the request shape is fixed
+        # (state/model/questions) and the upstream rejects unknown fields with
+        # 422, so no default parameters or chat-oriented normalization apply.
+        # Only the model field is rewritten to the provider's target model.
+        if protocol == Protocol.JEV:
+            new_body["model"] = target_model
+            return ConversionResult(path=path, body=new_body)
+
         new_body = self._apply_default_parameters(protocol, new_body, options or {})
         new_body["model"] = target_model
 
         # Normalize OpenAI legacy functions to tools
         if protocol == Protocol.OPENAI:
             new_body = self._normalize_openai_tooling_fields(new_body)
+
+        if protocol in (Protocol.OPENAI, Protocol.OPENAI_RESPONSES):
+            new_body = normalize_reasoning_for_openai(new_body)
 
         # Remove stream_options and include_usage for OpenAI streaming requests
         # Some OpenAI-compatible providers do not support these parameters
@@ -365,7 +388,15 @@ class ProtocolConverterManager:
                 if new_body.get("max_completion_tokens") is not None:
                     new_body["max_tokens"] = new_body["max_completion_tokens"]
                 else:
-                    new_body["max_tokens"] = 4096
+                    new_body["max_tokens"] = DEFAULT_MAX_TOKENS
+
+        # Runs after max_tokens is settled so a synthesized thinking budget
+        # can be kept below it.
+        if protocol == Protocol.ANTHROPIC:
+            new_body = normalize_reasoning_for_anthropic(
+                new_body,
+                thinking_style=(options or {}).get(ANTHROPIC_THINKING_STYLE_OPTION),
+            )
 
         return ConversionResult(path=path, body=new_body)
 

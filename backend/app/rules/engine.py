@@ -80,6 +80,7 @@ class RuleEngine:
                         provider_options=provider.provider_options,
                         proxy_enabled=provider.proxy_enabled,
                         proxy_url=provider.proxy_url,
+                        response_timeout_seconds=provider.response_timeout_seconds,
                         target_model=pm.target_model_name,
                         priority=pm.priority,
                         weight=pm.weight,
@@ -96,6 +97,7 @@ class RuleEngine:
                         model_per_image_price=model_mapping.per_image_price,
                         model_tiered_pricing=model_mapping.tiered_pricing,
                         provider_mapping_id=pm.id,
+                        paused_until=pm.paused_until,
                     )
                 )
 
@@ -148,6 +150,7 @@ class RuleEngine:
                         provider_options=provider.provider_options,
                         proxy_enabled=provider.proxy_enabled,
                         proxy_url=provider.proxy_url,
+                        response_timeout_seconds=provider.response_timeout_seconds,
                         target_model=pm.target_model_name,
                         priority=pm.priority,
                         weight=pm.weight,
@@ -164,6 +167,7 @@ class RuleEngine:
                         model_per_image_price=model_mapping.per_image_price,
                         model_tiered_pricing=model_mapping.tiered_pricing,
                         provider_mapping_id=pm.id,
+                        paused_until=pm.paused_until,
                     )
                 )
 

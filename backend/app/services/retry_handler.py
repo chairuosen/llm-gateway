@@ -6,197 +6,28 @@ Implements logic for request retry and provider failover.
 
 import asyncio
 import logging
+import math
 import time
+
+from dataclasses import dataclass, replace
 from datetime import datetime
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Awaitable
+from typing import Any, AsyncIterator, Callable, Optional, Awaitable
+
+import anyio
 
 from app.config import get_settings
-from app.common.time import utc_now
+from app.common.time import ensure_utc, utc_now
 from app.providers.base import ProviderResponse
 from app.rules.models import CandidateProvider
+from app.services.provider_health import (
+    ProviderHealthTracker,
+    provider_health_key,
+)
 from app.services.strategy import SelectionStrategy
+from app.domain.model import LatencyRoutingConfig
+from app.services.stream_latency import StreamLatencyTracker
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Circuit Breaker
-# ---------------------------------------------------------------------------
-
-@dataclass
-class _CircuitState:
-    """Per-provider circuit state."""
-    consecutive_failures: int = 0
-    # Monotonic timestamp (seconds) when the circuit opened; None = closed
-    opened_at: Optional[float] = None
-
-
-class CircuitBreakerRegistry:
-    """
-    In-process circuit breaker registry (singleton).
-
-    State machine per provider key:
-      CLOSED  → normal operation
-      OPEN    → provider is skipped; triggered after N consecutive failures
-      HALF-OPEN → cooldown elapsed; one probe request is allowed through;
-                  success → CLOSED, failure → OPEN again
-
-    Thread/coroutine safety: protected by a single asyncio.Lock.
-    """
-
-    def __init__(self) -> None:
-        self._states: dict[str, _CircuitState] = {}
-        self._lock: Optional[asyncio.Lock] = None
-
-    @property
-    def _alock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
-
-    def _key(self, candidate: CandidateProvider) -> str:
-        if candidate.provider_mapping_id is not None:
-            return f"mapping:{candidate.provider_mapping_id}"
-        return f"provider:{candidate.provider_id}:{candidate.target_model}"
-
-    def _state(self, key: str) -> _CircuitState:
-        if key not in self._states:
-            self._states[key] = _CircuitState()
-        return self._states[key]
-
-    async def is_open(self, candidate: CandidateProvider) -> bool:
-        """
-        Return True if the provider should be skipped (circuit is OPEN and still
-        within the cooldown window).  HALF-OPEN (cooldown elapsed) returns False so
-        a probe request is allowed.
-        """
-        settings = get_settings()
-        if not settings.CIRCUIT_BREAKER_ENABLED:
-            return False
-        key = self._key(candidate)
-        async with self._alock:
-            state = self._state(key)
-            if state.opened_at is None:
-                return False
-            elapsed = time.monotonic() - state.opened_at
-            if elapsed >= settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS:
-                # Transition to HALF-OPEN: reset failure count so a single success
-                # will close the circuit, but leave opened_at so we can detect the
-                # probe outcome in record_failure / record_success.
-                state.consecutive_failures = 0
-                return False  # allow the probe through
-            return True
-
-    async def record_failure(self, candidate: CandidateProvider) -> None:
-        """Record a failure for a provider; may open the circuit."""
-        settings = get_settings()
-        if not settings.CIRCUIT_BREAKER_ENABLED:
-            return
-        key = self._key(candidate)
-        async with self._alock:
-            state = self._state(key)
-            state.consecutive_failures += 1
-            logger.warning(
-                "[CB_DEBUG] record_failure key=%s consecutive_failures=%d opened_at=%s",
-                key, state.consecutive_failures, state.opened_at,
-            )
-            if state.consecutive_failures >= settings.CIRCUIT_BREAKER_FAILURE_THRESHOLD:
-                if state.opened_at is None:
-                    # Newly opened
-                    state.opened_at = time.monotonic()
-                    logger.warning(
-                        "Circuit OPENED for provider key=%s after %d consecutive failures; "
-                        "cooldown=%ds",
-                        key,
-                        state.consecutive_failures,
-                        settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
-                    )
-                else:
-                    # Probe in HALF-OPEN failed → reset cooldown timer
-                    state.opened_at = time.monotonic()
-                    logger.warning(
-                        "Circuit re-OPENED (probe failed) for provider key=%s; "
-                        "cooldown=%ds",
-                        key,
-                        settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
-                    )
-
-    async def record_success(self, candidate: CandidateProvider) -> None:
-        """Record a success; closes the circuit."""
-        settings = get_settings()
-        if not settings.CIRCUIT_BREAKER_ENABLED:
-            return
-        key = self._key(candidate)
-        async with self._alock:
-            state = self._state(key)
-            logger.warning(
-                "[CB_DEBUG] record_success key=%s consecutive_failures=%d opened_at=%s",
-                key, state.consecutive_failures, state.opened_at,
-            )
-            if state.opened_at is not None:
-                logger.info(
-                    "Circuit CLOSED for provider key=%s after successful probe", key
-                )
-            state.consecutive_failures = 0
-            state.opened_at = None
-
-    def reset(self, candidate: Optional[CandidateProvider] = None) -> None:
-        """Reset circuit state (mainly for testing)."""
-        if candidate is not None:
-            self._states.pop(self._key(candidate), None)
-        else:
-            self._states.clear()
-
-    def reset_by_key(self, key: str) -> bool:
-        """Reset circuit state for a specific key. Returns True if the key existed."""
-        if key in self._states:
-            del self._states[key]
-            return True
-        return False
-
-
-    def force_open_key(self, key: str) -> None:
-        """Force-open the circuit for a specific key (manual override)."""
-        state = self._states.setdefault(key, _CircuitState())
-        state.opened_at = time.monotonic()
-        state.consecutive_failures = 99  # sentinel: manually opened
-
-    def get_states_snapshot(self) -> dict:
-        """
-        Return a snapshot of all circuit states.
-
-        Returns a dict keyed by the internal key string, with:
-          - status: "CLOSED" | "OPEN" | "HALF_OPEN"
-          - consecutive_failures: int
-          - opened_seconds_ago: float | None
-        """
-        settings = get_settings()
-        cooldown = settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS
-        now = time.monotonic()
-        result = {}
-        for key, state in list(self._states.items()):
-            if state.opened_at is None:
-                status = "CLOSED"
-                opened_seconds_ago = None
-            else:
-                elapsed = now - state.opened_at
-                if elapsed >= cooldown:
-                    status = "HALF_OPEN"
-                else:
-                    status = "OPEN"
-                opened_seconds_ago = elapsed
-            result[key] = {
-                "status": status,
-                "consecutive_failures": state.consecutive_failures,
-                "opened_seconds_ago": opened_seconds_ago,
-            }
-        return result
-
-
-# Global singleton shared across all RetryHandler instances in this process.
-circuit_breaker = CircuitBreakerRegistry()
-
 
 @dataclass
 class AttemptRecord:
@@ -235,21 +66,24 @@ class RetryResult:
 class RetryHandler:
     """
     Retry and Failover Handler
-
+    
     Implements the following retry logic:
-    - Status code >= 500: Retry on the same provider, max N times, with delay
-    - Status code < 500: Switch directly to the next provider
+    - Status code >= 500: Retry on the same provider, max 3 times, 1000ms interval
+    - Optional request repair: Bounded corrective attempts per candidate (default one)
+    - Other status codes < 500: Switch directly to the next provider
     - All providers failed: Return the last failed response
-
-    Circuit breaker: providers that fail consecutively are temporarily skipped
-    (OPEN state) for a configurable cooldown period, enabling fast failover
-    to healthy providers without burning time on repeated retries.
     """
-
-    def __init__(self, strategy: SelectionStrategy):
+    
+    def __init__(
+        self,
+        strategy: SelectionStrategy,
+        health_tracker: ProviderHealthTracker | None = None,
+        latency_tracker: StreamLatencyTracker | None = None,
+        latency_config: LatencyRoutingConfig | None = None,
+    ):
         """
         Initialize Handler
-
+        
         Args:
             strategy: Provider Selection Strategy
         """
@@ -259,6 +93,9 @@ class RetryHandler:
         self.max_retries = settings.RETRY_MAX_ATTEMPTS
         # Retry interval (ms)
         self.retry_delay_ms = settings.RETRY_DELAY_MS
+        self.health_tracker = health_tracker
+        self.latency_tracker = latency_tracker
+        self.latency_config = latency_config or LatencyRoutingConfig()
 
     @staticmethod
     def _candidate_key(
@@ -281,32 +118,156 @@ class RetryHandler:
 
         This mirrors provider selection + failover ordering without making requests.
         """
-        if not candidates:
-            return []
+        return [
+            candidate
+            async for candidate in self._iter_ordered_candidates(
+                candidates,
+                requested_model,
+                input_tokens=input_tokens,
+                image_count=image_count,
+            )
+        ]
 
-        ordered: list[CandidateProvider] = []
+    async def _iter_ordered_candidates(
+        self,
+        candidates: list[CandidateProvider],
+        requested_model: str,
+        *,
+        input_tokens: Optional[int] = None,
+        image_count: Optional[int] = None,
+    ) -> AsyncIterator[CandidateProvider]:
+        """Yield candidates lazily in health-aware strategy order.
+
+        Strategy selection for a fallback group is deferred until the caller
+        actually asks for a candidate from that group. This is important for
+        stateful weighted strategies: a successful primary request must not
+        advance counters for fallback providers that were never attempted.
+        """
+        if not candidates:
+            return
+
+        # Split off temporarily-paused candidates: they remain eligible but are
+        # scheduled after every non-paused candidate, so a paused provider is
+        # only tried once all active providers have failed. An expired
+        # paused_until is treated as active.
+        now = utc_now()
+        active_candidates: list[CandidateProvider] = []
+        paused_candidates: list[CandidateProvider] = []
+        for candidate in candidates:
+            paused_until = candidate.paused_until
+            if paused_until is not None and ensure_utc(paused_until) > now:
+                paused_candidates.append(candidate)
+            else:
+                active_candidates.append(candidate)
+
+        groups: list[tuple[str, list[CandidateProvider]]] = []
+        healthy = active_candidates
+        degraded_groups: dict[float, list[CandidateProvider]] = {}
+        if self.health_tracker is not None and self.health_tracker.enabled:
+            snapshots = await self.health_tracker.get_snapshots(active_candidates)
+            healthy = []
+            for candidate in active_candidates:
+                snapshot = snapshots[provider_health_key(candidate)]
+                if not snapshot.degraded:
+                    healthy.append(candidate)
+                    continue
+                degraded_groups.setdefault(snapshot.failure_rate, []).append(candidate)
+
+        latency_degraded: list[CandidateProvider] = []
+        if healthy and self.latency_tracker is not None:
+            latency_snapshots = await self.latency_tracker.get_snapshots(
+                healthy, self.latency_config
+            )
+            if self.latency_config.enabled:
+                latency_healthy = []
+                for candidate in healthy:
+                    if latency_snapshots[provider_health_key(candidate)].degraded:
+                        latency_degraded.append(
+                            replace(
+                                candidate,
+                                weight=max(
+                                    1,
+                                    math.ceil(
+                                        candidate.weight
+                                        * self.latency_config.penalty_weight_percent
+                                        / 100
+                                    ),
+                                ),
+                            )
+                        )
+                    else:
+                        latency_healthy.append(candidate)
+                healthy = latency_healthy
+
+        if healthy:
+            groups.append((requested_model, healthy))
+        if latency_degraded:
+            groups.append((f"{requested_model}::latency-degraded", latency_degraded))
+        for failure_rate in sorted(degraded_groups):
+            # Isolate round-robin counters for degraded fallback groups so
+            # their distribution does not disturb the healthy pool.
+            group_model_key = f"{requested_model}::degraded::{failure_rate:.6f}"
+            groups.append((group_model_key, degraded_groups[failure_rate]))
+
+        # Paused candidates come last, in their own isolated strategy group.
+        if paused_candidates:
+            groups.append((f"{requested_model}::paused", paused_candidates))
+
+        for group_model_key, group_candidates in groups:
+            async for candidate in self._iter_strategy_candidates(
+                group_candidates,
+                group_model_key,
+                input_tokens=input_tokens,
+                image_count=image_count,
+            ):
+                yield candidate
+
+    async def _iter_strategy_candidates(
+        self,
+        candidates: list[CandidateProvider],
+        requested_model: str,
+        *,
+        input_tokens: Optional[int] = None,
+        image_count: Optional[int] = None,
+    ) -> AsyncIterator[CandidateProvider]:
+        """Lazily yield one strategy group in selection/failover order."""
+        if not candidates:
+            return
+
         tried_candidates: set[tuple[str, int] | tuple[str, int, str]] = set()
         current_provider = await self.strategy.select(candidates, requested_model, input_tokens, image_count)
         while current_provider is not None:
             current_key = self._candidate_key(current_provider)
             if current_key in tried_candidates:
                 break
-            ordered.append(current_provider)
             tried_candidates.add(current_key)
+            yield current_provider
             if len(tried_candidates) >= len(candidates):
-                break
+                return
             current_provider = await self._get_next_untried_provider(
                 candidates, tried_candidates, requested_model, current_provider, input_tokens, image_count
             )
 
-        if len(ordered) == len(candidates):
-            return ordered
-
         for candidate in candidates:
             if self._candidate_key(candidate) not in tried_candidates:
-                ordered.append(candidate)
+                yield candidate
 
-        return ordered
+    async def _record_health(
+        self,
+        provider: CandidateProvider,
+        response: ProviderResponse,
+    ) -> None:
+        if self.health_tracker is None:
+            return
+        try:
+            await self.health_tracker.record_response(provider, response)
+        except Exception:
+            # Health tracking must never make the proxy request fail.
+            logger.exception(
+                "Failed to update provider health: provider_id=%s target_model=%s",
+                provider.provider_id,
+                provider.target_model,
+            )
     
     async def execute_with_retry(
         self,
@@ -317,6 +278,8 @@ class RetryHandler:
         input_tokens: Optional[int] = None,
         image_count: Optional[int] = None,
         on_failure_attempt: Callable[[AttemptRecord], Awaitable[None]] | None = None,
+        repair_request: Callable[[CandidateProvider, ProviderResponse], bool] | None = None,
+        max_repair_attempts: int = 1,
     ) -> RetryResult:
         """
         Execute Request with Retry
@@ -341,33 +304,32 @@ class RetryHandler:
                 success=False,
                 attempts=[],
             )
-
-        # Track tried candidates
-        tried_candidates: set[tuple[str, int] | tuple[str, int, str]] = set()
+        
         total_retry_count = 0
         last_response: Optional[ProviderResponse] = None
         last_provider: Optional[CandidateProvider] = None
         attempts: list[AttemptRecord] = []
         attempt_index = 0
-
-        # Select the first provider, skipping circuit-broken ones
-        current_provider = await self._select_first_available(
-            candidates, requested_model, input_tokens, image_count
-        )
-
-        while current_provider is not None:
-            # Record current provider as tried
-            tried_candidates.add(self._candidate_key(current_provider))
+        
+        async for current_provider in self._iter_ordered_candidates(
+            candidates,
+            requested_model,
+            input_tokens=input_tokens,
+            image_count=image_count,
+        ):
             last_provider = current_provider
-
+            provider_response: Optional[ProviderResponse] = None
+            
             # Same provider retry count
             same_provider_retries = 0
-
+            repair_attempts = 0
+            
             while same_provider_retries < self.max_retries:
                 # Execute request
                 attempt_time = utc_now()
                 response = await forward_fn(current_provider)
                 last_response = response
+                provider_response = response
                 attempt_record = AttemptRecord(
                     provider=current_provider,
                     response=response,
@@ -379,7 +341,7 @@ class RetryHandler:
 
                 # Success response
                 if response.is_success:
-                    await circuit_breaker.record_success(current_provider)
+                    await self._record_health(current_provider, response)
                     return RetryResult(
                         response=response,
                         retry_count=total_retry_count,
@@ -411,18 +373,24 @@ class RetryHandler:
                     self.max_retries,
                 )
 
+                # Allow bounded corrective requests before ordinary retry/failover.
+                if repair_attempts < max_repair_attempts and repair_request is not None:
+                    if repair_request(current_provider, response):
+                        repair_attempts += 1
+                        total_retry_count += 1
+                        continue
+
                 # Status code >= 500: Retry on same provider
                 if response.is_server_error:
-                    await circuit_breaker.record_failure(current_provider)
                     same_provider_retries += 1
                     total_retry_count += 1
 
-                    if same_provider_retries < self.max_retries and not await circuit_breaker.is_open(current_provider):
+                    if same_provider_retries < self.max_retries:
                         # Wait before retry
                         await asyncio.sleep(self.retry_delay_ms / 1000)
                         continue
                     else:
-                        # Max retries reached or circuit opened, switch provider
+                        # Max retries reached, switch provider
                         logger.warning(
                             "Max retries reached for provider: provider_id=%s, provider_name=%s, switching to next provider",
                             current_provider.provider_id,
@@ -431,7 +399,6 @@ class RetryHandler:
                         break
                 else:
                     # Status code < 500: Switch provider immediately
-                    await circuit_breaker.record_failure(current_provider)
                     logger.warning(
                         "Client error from provider, switching: provider_id=%s, provider_name=%s, status_code=%s",
                         current_provider.provider_id,
@@ -441,16 +408,8 @@ class RetryHandler:
                     total_retry_count += 1
                     break
 
-            # Try to switch to the next provider
-            next_provider = await self._get_next_untried_provider(
-                candidates, tried_candidates, requested_model, current_provider, input_tokens, image_count
-            )
-
-            if next_provider is None:
-                # All providers tried
-                break
-
-            current_provider = next_provider
+            if provider_response is not None:
+                await self._record_health(current_provider, provider_response)
 
         # All providers failed
         return RetryResult(
@@ -473,6 +432,9 @@ class RetryHandler:
         input_tokens: Optional[int] = None,
         image_count: Optional[int] = None,
         on_failure_attempt: Callable[[AttemptRecord], Awaitable[None]] | None = None,
+        is_meaningful_chunk: Callable[[bytes], bool] | None = None,
+        repair_request: Callable[[CandidateProvider, ProviderResponse], bool] | None = None,
+        max_repair_attempts: int = 1,
     ) -> Any:
         """
         Execute Streaming Request with Retry
@@ -492,26 +454,29 @@ class RetryHandler:
                 error="No available providers",
             ), None, 0
             return
-
-        tried_candidates: set[tuple[str, int] | tuple[str, int, str]] = set()
+            
         total_retry_count = 0
         last_chunk: bytes = b""
         last_response: Optional[ProviderResponse] = None
         last_provider: Optional[CandidateProvider] = None
         attempt_index = 0
+        response_started = False
 
-        current_provider = await self._select_first_available(
-            candidates, requested_model, input_tokens, image_count
-        )
-
-        while current_provider is not None:
-            tried_candidates.add(self._candidate_key(current_provider))
+        async for current_provider in self._iter_ordered_candidates(
+            candidates,
+            requested_model,
+            input_tokens=input_tokens,
+            image_count=image_count,
+        ):
             last_provider = current_provider
             same_provider_retries = 0
-            pending_attempt_record: Optional[AttemptRecord] = None
-
+            repair_attempts = 0
+            provider_response: Optional[ProviderResponse] = None
+            
             while same_provider_retries < self.max_retries:
                 try:
+                    attempt_started_at = time.monotonic()
+                    latency_recorded = False
                     # Get generator
                     attempt_time = utc_now()
                     result = forward_stream_fn(current_provider)
@@ -523,6 +488,7 @@ class RetryHandler:
                     # Get first chunk
                     chunk, response = await anext(generator)
                     last_response = response
+                    provider_response = response
                     last_chunk = chunk
                     attempt_record = AttemptRecord(
                         provider=current_provider,
@@ -533,11 +499,37 @@ class RetryHandler:
                     attempt_index += 1
 
                     if response.is_success:
-                        await circuit_breaker.record_success(current_provider)
                         # Success, yield subsequent data
-                        yield chunk, response, current_provider, total_retry_count
-                        async for chunk, response in generator:
+                        if is_meaningful_chunk is not None and is_meaningful_chunk(chunk):
+                            await self._record_stream_latency(
+                                current_provider,
+                                (time.monotonic() - attempt_started_at) * 1000,
+                            )
+                            latency_recorded = True
+                        response_started = True
+                        try:
                             yield chunk, response, current_provider, total_retry_count
+                            final_response = response
+                            async for chunk, stream_response in generator:
+                                final_response = stream_response
+                                last_response = stream_response
+                                if (
+                                    not latency_recorded
+                                    and is_meaningful_chunk is not None
+                                    and stream_response.is_success
+                                    and is_meaningful_chunk(chunk)
+                                ):
+                                    await self._record_stream_latency(
+                                        current_provider,
+                                        (time.monotonic() - attempt_started_at) * 1000,
+                                    )
+                                    latency_recorded = True
+                                yield chunk, stream_response, current_provider, total_retry_count
+                        finally:
+                            if hasattr(generator, "aclose"):
+                                with anyio.CancelScope(shield=True):
+                                    await generator.aclose()
+                        await self._record_health(current_provider, final_response)
                         return
 
                     if on_failure_attempt is not None:
@@ -563,12 +555,26 @@ class RetryHandler:
                         self.max_retries,
                     )
 
+                    # The first response failed; nothing has been sent downstream.
+                    # Close its generator before opening a replacement connection.
+                    if hasattr(generator, "aclose"):
+                        try:
+                            await generator.aclose()
+                        except Exception:
+                            # Cleanup must not turn a known HTTP error into a 502
+                            # and accidentally change its retry/failover policy.
+                            logger.exception("Failed to close unsuccessful upstream stream")
+                    if repair_attempts < max_repair_attempts and repair_request is not None:
+                        if repair_request(current_provider, response):
+                            repair_attempts += 1
+                            total_retry_count += 1
+                            continue
+
                     # Failure logic
                     if response.is_server_error:
-                        await circuit_breaker.record_failure(current_provider)
                         same_provider_retries += 1
                         total_retry_count += 1
-                        if same_provider_retries < self.max_retries and not await circuit_breaker.is_open(current_provider):
+                        if same_provider_retries < self.max_retries:
                             await asyncio.sleep(self.retry_delay_ms / 1000)
                             continue
                         else:
@@ -577,10 +583,8 @@ class RetryHandler:
                                 current_provider.provider_id,
                                 current_provider.provider_name,
                             )
-                            pending_attempt_record = attempt_record
                             break
                     else:
-                        await circuit_breaker.record_failure(current_provider)
                         logger.warning(
                             "Client error from stream provider, switching: provider_id=%s, provider_name=%s, status_code=%s",
                             current_provider.provider_id,
@@ -588,10 +592,12 @@ class RetryHandler:
                             response.status_code,
                         )
                         total_retry_count += 1
-                        pending_attempt_record = attempt_record
                         break
 
                 except Exception as e:
+                    # Replaying after a successful response starts would duplicate output.
+                    if response_started:
+                        raise
                     # Network or other exceptions
                     attempt_time = utc_now()
                     attempt_record = AttemptRecord(
@@ -600,8 +606,9 @@ class RetryHandler:
                         request_time=attempt_time,
                         attempt_index=attempt_index,
                     )
+                    last_response = attempt_record.response
+                    provider_response = attempt_record.response
                     attempt_index += 1
-                    await circuit_breaker.record_failure(current_provider)
                     if on_failure_attempt is not None:
                         try:
                             await on_failure_attempt(attempt_record)
@@ -623,7 +630,7 @@ class RetryHandler:
                     )
                     same_provider_retries += 1
                     total_retry_count += 1
-                    if same_provider_retries < self.max_retries and not await circuit_breaker.is_open(current_provider):
+                    if same_provider_retries < self.max_retries:
                         await asyncio.sleep(self.retry_delay_ms / 1000)
                         continue
                     else:
@@ -632,67 +639,35 @@ class RetryHandler:
                             current_provider.provider_id,
                             current_provider.provider_name,
                         )
-                        pending_attempt_record = attempt_record
                         break
 
-            next_provider = await self._get_next_untried_provider(
-                candidates, tried_candidates, requested_model, current_provider, input_tokens, image_count
-            )
-            if next_provider is None:
-                break
-            current_provider = next_provider
-
+            if provider_response is not None:
+                await self._record_health(current_provider, provider_response)
+            
         # All failed, return last error
         yield last_chunk, last_response or ProviderResponse(
             status_code=503,
             error="All providers failed",
         ), last_provider, total_retry_count
 
-    async def _select_first_available(
+    async def _record_stream_latency(
         self,
-        candidates: list[CandidateProvider],
-        requested_model: str,
-        input_tokens: Optional[int] = None,
-        image_count: Optional[int] = None,
-    ) -> Optional[CandidateProvider]:
-        """
-        Select the first available (non-circuit-broken) provider.
-
-        Falls back gracefully: if ALL providers are circuit-broken, returns the
-        strategy's normal choice (better to try a tripped provider than return 503
-        immediately when there might be a half-open probe opportunity).
-        """
-        candidate_provider = await self.strategy.select(candidates, requested_model, input_tokens, image_count)
-        # Fast path: circuit open, walk forward until we find an available one.
-        if candidate_provider is not None and await circuit_breaker.is_open(candidate_provider):
-            tried: set[tuple[str, int] | tuple[str, int, str]] = set()
-            tried.add(self._candidate_key(candidate_provider))
-            for _ in range(len(candidates)):
-                nxt = await self.strategy.get_next(
-                    candidates, requested_model, candidate_provider, input_tokens, image_count
-                )
-                if nxt is None:
-                    break
-                key = self._candidate_key(nxt)
-                if key in tried:
-                    break
-                tried.add(key)
-                if not await circuit_breaker.is_open(nxt):
-                    logger.info(
-                        "Circuit breaker: skipped %d provider(s), selected provider_id=%s",
-                        len(tried) - 1,
-                        nxt.provider_id,
-                    )
-                    return nxt
-                candidate_provider = nxt
-            # All circuit-broken: fall back to the strategy's original choice
-            logger.warning(
-                "Circuit breaker: all %d providers are open; falling back to strategy default",
-                len(candidates),
+        provider: CandidateProvider,
+        ttft_ms: float,
+    ) -> None:
+        if self.latency_tracker is None or not self.latency_config.enabled:
+            return
+        try:
+            await self.latency_tracker.record_ttft(
+                provider, self.latency_config, ttft_ms
             )
-            return await self.strategy.select(candidates, requested_model, input_tokens, image_count)
-        return candidate_provider
-
+        except Exception:
+            logger.exception(
+                "Failed to update provider stream latency: provider_id=%s target_model=%s",
+                provider.provider_id,
+                provider.target_model,
+            )
+    
     async def _get_next_untried_provider(
         self,
         candidates: list[CandidateProvider],
@@ -703,11 +678,18 @@ class RetryHandler:
         image_count: Optional[int] = None,
     ) -> Optional[CandidateProvider]:
         """
-        Get next untried provider using the selection strategy.
+        Get next untried provider using the selection strategy
 
-        Skips providers whose circuit is OPEN when possible; if all remaining
-        providers are circuit-broken, still returns the next untried one so the
-        caller can attempt a probe rather than failing immediately.
+        Args:
+            candidates: List of candidate providers
+            tried_candidates: Set of tried candidate keys
+            requested_model: Requested model name
+            current_provider: Current provider
+            input_tokens: Number of input tokens (for cost-based selection)
+            image_count: Number of images (for per_image billing)
+
+        Returns:
+            Optional[CandidateProvider]: Next provider
         """
         candidate_keys = {self._candidate_key(c) for c in candidates}
         if candidate_keys and candidate_keys.issubset(tried_candidates):
@@ -718,24 +700,15 @@ class RetryHandler:
             candidates, requested_model, current_provider, input_tokens, image_count
         )
 
-        first_untried: Optional[CandidateProvider] = None
-
-        # Keep trying until we find an untried, non-open provider or run out of options.
+        # Keep trying until we find an untried provider or run out of options.
         # Some strategies can cycle indefinitely; cap iterations to avoid infinite loops.
         for _ in range(max(1, len(candidate_keys))):
             if next_provider is None:
-                break
-            key = self._candidate_key(next_provider)
-            if key not in tried_candidates:
-                # Remember first untried regardless of circuit state (fallback)
-                if first_untried is None:
-                    first_untried = next_provider
-                # Prefer one whose circuit is not open
-                if not await circuit_breaker.is_open(next_provider):
-                    return next_provider
+                return None
+            if self._candidate_key(next_provider) not in tried_candidates:
+                return next_provider
             next_provider = await self.strategy.get_next(
                 candidates, requested_model, next_provider, input_tokens, image_count
             )
 
-        # All remaining are circuit-broken; still return the first untried for a probe
-        return first_untried
+        return None

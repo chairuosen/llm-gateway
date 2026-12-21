@@ -11,8 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.time import ensure_utc, to_utc_naive, utc_now
 from app.db.models import ModelMappingProvider as ModelMappingProviderORM
-from app.db.models import RequestLog, ServiceProvider
-from app.domain.provider import Provider, ProviderCreate, ProviderUpdate
+from app.db.models import ServiceProvider
+from app.domain.provider import (
+    DEFAULT_RESPONSE_TIMEOUT_SECONDS,
+    Provider,
+    ProviderCreate,
+    ProviderUpdate,
+)
 from app.repositories.provider_repo import ProviderRepository
 
 
@@ -23,7 +28,7 @@ class SQLAlchemyProviderRepository(ProviderRepository):
     Uses SQLAlchemy ORM to implement database operations for Providers.
     """
     
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: AsyncSession, *, validate_reads: bool = True):
         """
         Initialize Repository
         
@@ -31,6 +36,7 @@ class SQLAlchemyProviderRepository(ProviderRepository):
             session: Async database session
         """
         self.session = session
+        self._validate_reads = validate_reads
     
     def _to_domain(self, entity: ServiceProvider) -> Provider:
         """
@@ -42,7 +48,10 @@ class SQLAlchemyProviderRepository(ProviderRepository):
         Returns:
             Provider: Domain model
         """
-        return Provider(
+        # Admin writes validate URLs before persistence. Background runtime
+        # projections must not run blocking DNS validation on every saved URL.
+        factory = Provider if self._validate_reads else Provider.model_construct
+        return factory(
             id=entity.id,
             name=entity.name,
             remark=entity.remark,
@@ -55,6 +64,9 @@ class SQLAlchemyProviderRepository(ProviderRepository):
             provider_options=entity.provider_options,
             proxy_enabled=entity.proxy_enabled,
             proxy_url=entity.proxy_url,
+            response_timeout_seconds=(
+                entity.response_timeout_seconds or DEFAULT_RESPONSE_TIMEOUT_SECONDS
+            ),
             is_active=entity.is_active,
             created_at=ensure_utc(entity.created_at),
             updated_at=ensure_utc(entity.updated_at),
@@ -74,6 +86,7 @@ class SQLAlchemyProviderRepository(ProviderRepository):
             provider_options=data.provider_options,
             proxy_enabled=data.proxy_enabled,
             proxy_url=data.proxy_url,
+            response_timeout_seconds=data.response_timeout_seconds,
             is_active=data.is_active,
         )
         self.session.add(entity)
@@ -134,7 +147,27 @@ class SQLAlchemyProviderRepository(ProviderRepository):
         entities = result.scalars().all()
         
         return [self._to_domain(e) for e in entities], total
-    
+
+    async def get_name_list(
+        self,
+        is_active: Optional[bool] = None,
+    ) -> list[Provider]:
+        """Get Provider name list without pagination"""
+        query = select(ServiceProvider)
+
+        if is_active is not None:
+            query = query.where(ServiceProvider.is_active == is_active)
+
+        query = query.order_by(
+            func.lower(ServiceProvider.name).asc(),
+            ServiceProvider.name.asc(),
+        )
+
+        result = await self.session.execute(query)
+        entities = result.scalars().all()
+
+        return [self._to_domain(e) for e in entities]
+
     async def update(self, id: int, data: ProviderUpdate) -> Optional[Provider]:
         """Update Provider"""
         result = await self.session.execute(
@@ -165,13 +198,7 @@ class SQLAlchemyProviderRepository(ProviderRepository):
         
         if not entity:
             return False
-        
-        # Preserve historical names and usage while releasing the nullable FK.
-        await self.session.execute(
-            update(RequestLog)
-            .where(RequestLog.provider_id == id)
-            .values(provider_id=None)
-        )
+
         await self.session.delete(entity)
         await self.session.commit()
         return True

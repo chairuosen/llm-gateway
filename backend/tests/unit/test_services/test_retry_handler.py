@@ -3,10 +3,12 @@ Retry Handler Unit Tests
 """
 
 import pytest
-import time
 from unittest.mock import AsyncMock
-from app.services.retry_handler import RetryHandler, CircuitBreakerRegistry, circuit_breaker
-from app.services.strategy import RoundRobinStrategy, PriorityStrategy
+from app.services.retry_handler import RetryHandler
+from app.services.strategy import PriorityStrategy, RoundRobinStrategy
+from app.domain.model import LatencyRoutingConfig
+from app.services.provider_health import provider_health_key
+from app.services.stream_latency import StreamLatencyTracker, stream_chunk_has_text
 from app.providers.base import ProviderResponse
 from app.rules.models import CandidateProvider
 
@@ -161,6 +163,47 @@ class TestRetryHandler:
         assert result.response.status_code == 503
 
     @pytest.mark.asyncio
+    async def test_stream_records_only_first_meaningful_text_chunk(self):
+        tracker = StreamLatencyTracker()
+        policy = LatencyRoutingConfig(
+            enabled=True,
+            ttft_threshold_ms=300000,
+            min_samples=1,
+            breach_count=1,
+        )
+        handler = RetryHandler(
+            self.strategy,
+            latency_tracker=tracker,
+            latency_config=policy,
+        )
+        candidate = self.candidates[0]
+
+        def forward_stream_fn(_candidate):
+            async def stream():
+                response = ProviderResponse(status_code=200)
+                yield b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', response
+                yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n', response
+                yield b'data: {"choices":[{"delta":{"content":"again"}}]}\n\n', response
+
+            return stream()
+
+        chunks = [
+            item
+            async for item in handler.execute_with_retry_stream(
+                [candidate],
+                "test",
+                forward_stream_fn,
+                is_meaningful_chunk=stream_chunk_has_text,
+            )
+        ]
+        snapshot = (await tracker.get_snapshots([candidate], policy))[
+            provider_health_key(candidate)
+        ]
+
+        assert len(chunks) == 3
+        assert snapshot.sample_count == 1
+
+    @pytest.mark.asyncio
     async def test_switch_between_same_provider_multiple_target_models(self):
         """Failover should work for multiple mappings under one provider."""
         self.strategy.reset()
@@ -205,194 +248,205 @@ class TestRetryHandler:
         assert called_models == ["model-a", "model-b"]
 
 
-# ---------------------------------------------------------------------------
-# Circuit Breaker Tests
-# ---------------------------------------------------------------------------
+def _priority_fallback_candidates() -> list[CandidateProvider]:
+    return [
+        CandidateProvider(
+            provider_mapping_id=301,
+            provider_id=1,
+            provider_name="Primary",
+            base_url="https://primary.example.com",
+            protocol="openai",
+            api_key="key1",
+            target_model="primary-model",
+            priority=0,
+            weight=1,
+        ),
+        CandidateProvider(
+            provider_mapping_id=302,
+            provider_id=2,
+            provider_name="FallbackA",
+            base_url="https://fallback-a.example.com",
+            protocol="openai",
+            api_key="key2",
+            target_model="fallback-a-model",
+            priority=1,
+            weight=1,
+        ),
+        CandidateProvider(
+            provider_mapping_id=303,
+            provider_id=3,
+            provider_name="FallbackB",
+            base_url="https://fallback-b.example.com",
+            protocol="openai",
+            api_key="key3",
+            target_model="fallback-b-model",
+            priority=1,
+            weight=3,
+        ),
+    ]
 
-def _make_candidate(provider_id: int, priority: int = 1) -> CandidateProvider:
-    return CandidateProvider(
-        provider_id=provider_id,
-        provider_name=f"Provider{provider_id}",
-        base_url=f"https://api{provider_id}.com",
-        protocol="openai",
-        api_key=f"key{provider_id}",
-        target_model=f"model{provider_id}",
-        priority=priority,
+
+@pytest.mark.asyncio
+async def test_unattempted_priority_fallback_does_not_advance_weight_counter():
+    handler = RetryHandler(PriorityStrategy())
+    candidates = _priority_fallback_candidates()
+    fallback_provider_ids: list[int] = []
+
+    for request_number in range(1, 9):
+        async def forward_fn(candidate, current_request=request_number):
+            if candidate.priority == 0:
+                if current_request % 4 == 0:
+                    return ProviderResponse(status_code=400, error="primary failed")
+                return ProviderResponse(status_code=200, body={"ok": True})
+
+            fallback_provider_ids.append(candidate.provider_id)
+            return ProviderResponse(status_code=200, body={"ok": True})
+
+        result = await handler.execute_with_retry(
+            candidates,
+            "test-model",
+            forward_fn,
+        )
+        assert result.success is True
+
+    # The 1:3 fallback group was reached only twice, so its first two actual
+    # selections must be A then B. Successful primary requests do not count.
+    assert fallback_provider_ids == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_unattempted_stream_fallback_does_not_advance_weight_counter():
+    handler = RetryHandler(PriorityStrategy())
+    candidates = _priority_fallback_candidates()
+    fallback_provider_ids: list[int] = []
+
+    for request_number in range(1, 9):
+        def forward_stream_fn(candidate, current_request=request_number):
+            async def stream():
+                if candidate.priority == 0:
+                    if current_request % 4 == 0:
+                        yield b"", ProviderResponse(
+                            status_code=400,
+                            error="primary failed",
+                        )
+                        return
+                    yield b"ok", ProviderResponse(status_code=200)
+                    return
+
+                fallback_provider_ids.append(candidate.provider_id)
+                yield b"ok", ProviderResponse(status_code=200)
+
+            return stream()
+
+        chunks = [
+            item
+            async for item in handler.execute_with_retry_stream(
+                candidates,
+                "test-model",
+                forward_stream_fn,
+            )
+        ]
+        assert chunks[-1][1].is_success is True
+
+    assert fallback_provider_ids == [2, 3]
+
+
+def _paused_candidates(paused_until):
+    """Three candidates A, C active and B paused (paused_until)."""
+    return [
+        CandidateProvider(
+            provider_mapping_id=401,
+            provider_id=1,
+            provider_name="A",
+            base_url="https://a.example.com",
+            protocol="openai",
+            api_key="k1",
+            target_model="model-a",
+            priority=0,
+        ),
+        CandidateProvider(
+            provider_mapping_id=402,
+            provider_id=2,
+            provider_name="B-paused",
+            base_url="https://b.example.com",
+            protocol="openai",
+            api_key="k2",
+            target_model="model-b",
+            priority=1,
+            paused_until=paused_until,
+        ),
+        CandidateProvider(
+            provider_mapping_id=403,
+            provider_id=3,
+            provider_name="C",
+            base_url="https://c.example.com",
+            protocol="openai",
+            api_key="k3",
+            target_model="model-c",
+            priority=2,
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_paused_candidate_scheduled_last():
+    """A candidate paused into the future is ordered after all active ones."""
+    from datetime import timedelta
+    from app.common.time import utc_now
+
+    handler = RetryHandler(PriorityStrategy())
+    candidates = _paused_candidates(utc_now() + timedelta(hours=1))
+
+    ordered = await handler.get_ordered_candidates(candidates, "test-model")
+    ids = [c.provider_mapping_id for c in ordered]
+
+    # B (402) is paused, so it must come after both active A (401) and C (403).
+    assert ids[-1] == 402
+    assert set(ids[:-1]) == {401, 403}
+
+
+@pytest.mark.asyncio
+async def test_expired_pause_is_treated_as_active():
+    """A paused_until in the past no longer deprioritizes the candidate."""
+    from datetime import timedelta
+    from app.common.time import utc_now
+
+    handler = RetryHandler(PriorityStrategy())
+    candidates = _paused_candidates(utc_now() - timedelta(hours=1))
+
+    ordered = await handler.get_ordered_candidates(candidates, "test-model")
+    ids = [c.provider_mapping_id for c in ordered]
+
+    # Expired pause => normal priority order 401, 402, 403.
+    assert ids == [401, 402, 403]
+
+
+@pytest.mark.asyncio
+async def test_paused_candidate_still_tried_when_active_fail():
+    """When every active provider fails, the paused one is used as last resort."""
+    from datetime import timedelta
+    from app.common.time import utc_now
+
+    handler = RetryHandler(PriorityStrategy())
+    handler.max_retries = 1
+    candidates = _paused_candidates(utc_now() + timedelta(hours=1))
+    tried: list[int] = []
+
+    async def forward_fn(candidate):
+        tried.append(candidate.provider_mapping_id)
+        # Active providers (A, C) fail with client error; paused B succeeds.
+        if candidate.provider_mapping_id == 402:
+            return ProviderResponse(status_code=200, body={"ok": True})
+        return ProviderResponse(status_code=400, body={"err": "bad"})
+
+    result = await handler.execute_with_retry(
+        candidates=candidates,
+        requested_model="test-model",
+        forward_fn=forward_fn,
     )
 
-
-class TestCircuitBreakerRegistry:
-    """Unit tests for CircuitBreakerRegistry (independent of RetryHandler)."""
-
-    def setup_method(self):
-        self.cb = CircuitBreakerRegistry()
-        self.p = _make_candidate(1)
-
-    @pytest.mark.asyncio
-    async def test_initially_closed(self):
-        assert await self.cb.is_open(self.p) is False
-
-    @pytest.mark.asyncio
-    async def test_opens_after_threshold(self):
-        # Default threshold in registry is read from settings; force it via env / monkeypatch
-        # Here we manipulate internal state directly for speed.
-        from app.config import get_settings
-        threshold = get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD
-        for _ in range(threshold):
-            await self.cb.record_failure(self.p)
-        assert await self.cb.is_open(self.p) is True
-
-    @pytest.mark.asyncio
-    async def test_success_closes_circuit(self):
-        from app.config import get_settings
-        threshold = get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD
-        for _ in range(threshold):
-            await self.cb.record_failure(self.p)
-        assert await self.cb.is_open(self.p) is True
-        await self.cb.record_success(self.p)
-        assert await self.cb.is_open(self.p) is False
-
-    @pytest.mark.asyncio
-    async def test_half_open_after_cooldown(self):
-        """After cooldown, is_open returns False (probe allowed)."""
-        cb = CircuitBreakerRegistry()
-        p = _make_candidate(99)
-        # Manually set opened_at to far in the past to simulate cooldown elapsed
-        from app.config import get_settings
-        cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
-        key = f"provider:99:model99"
-        from app.services.retry_handler import _CircuitState
-        import time
-        cb._states[key] = _CircuitState(
-            consecutive_failures=get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at=time.monotonic() - cooldown - 1,  # already past cooldown
-        )
-        # Should be half-open → is_open returns False
-        assert await cb.is_open(p) is False
-
-    @pytest.mark.asyncio
-    async def test_reset_clears_state(self):
-        from app.config import get_settings
-        threshold = get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD
-        for _ in range(threshold):
-            await self.cb.record_failure(self.p)
-        assert await self.cb.is_open(self.p) is True
-        self.cb.reset(self.p)
-        assert await self.cb.is_open(self.p) is False
-
-
-class TestRetryHandlerCircuitBreaker:
-    """Integration tests: RetryHandler skips circuit-broken providers."""
-
-    def setup_method(self):
-        self.strategy = PriorityStrategy()
-        self.handler = RetryHandler(self.strategy)
-        self.handler.max_retries = 2
-        self.handler.retry_delay_ms = 0
-        # Reset the global circuit breaker between tests
-        circuit_breaker.reset()
-
-    @pytest.mark.asyncio
-    async def test_skips_open_provider_on_initial_select(self):
-        """If the top-priority provider is circuit-broken, start with the next one."""
-        from app.config import get_settings
-        threshold = get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD
-
-        p1 = _make_candidate(1, priority=1)
-        p2 = _make_candidate(2, priority=2)
-        candidates = [p1, p2]
-
-        # Trip p1's circuit in the global registry
-        for _ in range(threshold):
-            await circuit_breaker.record_failure(p1)
-        assert await circuit_breaker.is_open(p1) is True
-
-        called: list[int] = []
-
-        async def forward_fn(candidate):
-            called.append(candidate.provider_id)
-            return ProviderResponse(status_code=200, body={"ok": True})
-
-        result = await self.handler.execute_with_retry(
-            candidates=candidates,
-            requested_model="test",
-            forward_fn=forward_fn,
-        )
-
-        assert result.success is True
-        # p1 should have been skipped; only p2 called
-        assert called == [2], f"Expected [2], got {called}"
-
-    @pytest.mark.asyncio
-    async def test_circuit_opens_after_consecutive_failures_and_skipped_next_request(self, monkeypatch):
-        """After threshold failures, the provider is skipped on subsequent requests."""
-        import app.config as cfg_module
-
-        class FakeSettings:
-            CIRCUIT_BREAKER_ENABLED = True
-            CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2
-            CIRCUIT_BREAKER_COOLDOWN_SECONDS = 300
-            RETRY_MAX_ATTEMPTS = 2
-            RETRY_DELAY_MS = 0
-
-        monkeypatch.setattr(cfg_module, "get_settings", lambda: FakeSettings())
-
-        p1 = _make_candidate(1, priority=1)
-        p2 = _make_candidate(2, priority=2)
-        candidates = [p1, p2]
-        call_log: list[int] = []
-
-        # First request: p1 fails twice → circuit opens; p2 succeeds
-        async def first_forward(candidate):
-            call_log.append(candidate.provider_id)
-            if candidate.provider_id == 1:
-                return ProviderResponse(status_code=500, error="server error")
-            return ProviderResponse(status_code=200, body={"ok": True})
-
-        result1 = await self.handler.execute_with_retry(
-            candidates=candidates, requested_model="test", forward_fn=first_forward
-        )
-        assert result1.success is True
-        assert result1.final_provider.provider_id == 2
-        assert await circuit_breaker.is_open(p1) is True
-
-        # Second request: p1 should be skipped immediately
-        call_log.clear()
-        async def second_forward(candidate):
-            call_log.append(candidate.provider_id)
-            return ProviderResponse(status_code=200, body={"ok": True})
-
-        result2 = await self.handler.execute_with_retry(
-            candidates=candidates, requested_model="test", forward_fn=second_forward
-        )
-        assert result2.success is True
-        assert 1 not in call_log, f"p1 should have been skipped, but was called: {call_log}"
-        assert call_log == [2]
-
-    @pytest.mark.asyncio
-    async def test_fallback_when_all_open(self):
-        """When all providers are circuit-broken, still attempt rather than 503."""
-        from app.config import get_settings
-        threshold = get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD
-
-        p1 = _make_candidate(1, priority=1)
-        p2 = _make_candidate(2, priority=2)
-
-        for _ in range(threshold):
-            await circuit_breaker.record_failure(p1)
-            await circuit_breaker.record_failure(p2)
-        assert await circuit_breaker.is_open(p1) is True
-        assert await circuit_breaker.is_open(p2) is True
-
-        called: list[int] = []
-
-        async def forward_fn(candidate):
-            called.append(candidate.provider_id)
-            return ProviderResponse(status_code=200, body={"ok": True})
-
-        result = await self.handler.execute_with_retry(
-            candidates=[p1, p2], requested_model="test", forward_fn=forward_fn
-        )
-        # Should have attempted at least one provider (fallback mode)
-        assert len(called) >= 1
-        assert result.success is True
+    assert result.success is True
+    assert result.final_provider.provider_mapping_id == 402
+    # Paused B is only reached after both active providers were tried.
+    assert tried[-1] == 402
+    assert set(tried[:-1]) == {401, 403}

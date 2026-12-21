@@ -7,7 +7,7 @@ Used when upstream returns SSE (text/event-stream) to extract incremental text f
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Optional
 
 from app.common.token_counter import get_token_counter
@@ -47,7 +47,7 @@ class SSEDecoder:
     @staticmethod
     def _extract_data_payload(event: bytes) -> Optional[str]:
         data_lines: list[bytes] = []
-        for line in event.split(b"\n"):
+        for line in event.splitlines():
             if not line:
                 continue
             if line.startswith(b"data:"):
@@ -63,6 +63,35 @@ class SSEDecoder:
             return None
 
 
+_TERMINAL_EVENT_TYPES = {
+    "anthropic": {"message_stop"},
+    "openai_responses": {"response.completed", "response.failed", "response.incomplete"},
+}
+
+
+def is_terminal_sse_event(event: bytes, protocol: str) -> bool:
+    if protocol == "openai":
+        if b"[DONE]" not in event:
+            return False
+        payload = SSEDecoder._extract_data_payload(event)
+        return payload is not None and payload.strip() == "[DONE]"
+    terminal_types = _TERMINAL_EVENT_TYPES.get(protocol)
+    if terminal_types is None:
+        return False
+    for line in event.splitlines():
+        if line.startswith(b"event:"):
+            return line[6:].strip().decode("utf-8", errors="replace") in terminal_types
+    payload = SSEDecoder._extract_data_payload(event)
+    if payload is None:
+        return False
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return False
+    event_type = data.get("type") if isinstance(data, dict) else None
+    return isinstance(event_type, str) and event_type in terminal_types
+
+
 @dataclass
 class StreamUsageResult:
     output_text: str
@@ -72,6 +101,41 @@ class StreamUsageResult:
     input_tokens: Optional[int]
     upstream_reported_output_tokens: Optional[int]
     usage_details: Optional[dict[str, Any]]
+    final_usage: bool = False
+    estimated_output_tokens: int = 0
+
+
+def _merge_usage_details(
+    previous: Optional[UsageDetails],
+    current: UsageDetails,
+) -> UsageDetails:
+    if previous is None:
+        return current
+
+    values: dict[str, Any] = {}
+    for field in fields(UsageDetails):
+        name = field.name
+        old_value = getattr(previous, name)
+        new_value = getattr(current, name)
+        values[name] = new_value if new_value is not None else old_value
+
+    old_raw = previous.raw_usage
+    new_raw = current.raw_usage
+    if isinstance(old_raw, dict) and isinstance(new_raw, dict):
+        values["raw_usage"] = {**old_raw, **new_raw}
+
+    old_extra = previous.extra_usage
+    new_extra = current.extra_usage
+    if isinstance(old_extra, dict) and isinstance(new_extra, dict):
+        values["extra_usage"] = {**old_extra, **new_extra}
+
+    if current.total_tokens is None:
+        input_tokens = values.get("input_tokens")
+        output_tokens = values.get("output_tokens")
+        if input_tokens is not None and output_tokens is not None:
+            values["total_tokens"] = input_tokens + output_tokens
+
+    return UsageDetails(**values)
 
 
 class StreamUsageAccumulator:
@@ -93,15 +157,20 @@ class StreamUsageAccumulator:
 
         self._text_parts: list[str] = []
         self._thinking_parts: list[str] = []
+        self.has_error = False
         self._tool_calls_buffer: dict[int, dict[str, Any]] = {}
         self._upstream_output_tokens: Optional[int] = None
         self._upstream_input_tokens: Optional[int] = None
         self._usage_details: Optional[UsageDetails] = None
+        self._final_usage = False
+        self._anthropic_delta = False
+        self._anthropic_input_valid = False
+        self._openai_usage = False
 
     @property
     def has_content(self) -> bool:
         """Return True if any text or tool-call content has been seen so far."""
-        return bool(self._text_parts) or bool(self._tool_calls_buffer)
+        return bool(self._text_parts or self._thinking_parts or self._tool_calls_buffer)
 
     @property
     def current_output_text(self) -> str:
@@ -131,10 +200,10 @@ class StreamUsageAccumulator:
             except Exception:
                 pass
 
-        output_text = "".join(self._text_parts)
+        output_text = "".join(self._thinking_parts + self._text_parts)
         output_tokens = (
             self._upstream_output_tokens
-            if self._upstream_output_tokens
+            if self._upstream_output_tokens is not None
             else self._token_counter.count_tokens(output_text, self.model)
         )
 
@@ -146,6 +215,8 @@ class StreamUsageAccumulator:
             truncated = False
 
         return StreamUsageResult(
+            final_usage=self._final_usage,
+            estimated_output_tokens=self._token_counter.count_tokens(output_text, self.model),
             output_text=output_text,
             output_preview=preview,
             output_preview_truncated=truncated,
@@ -161,6 +232,7 @@ class StreamUsageAccumulator:
 
         stripped = payload.strip()
         if stripped == "[DONE]":
+            self._final_usage = self._final_usage or self._openai_usage
             return
 
         try:
@@ -168,6 +240,10 @@ class StreamUsageAccumulator:
         except Exception:
             return
 
+        if not isinstance(data, dict):
+            return
+        if data.get("error") or data.get("type") == "error":
+            self.has_error = True
         if self.protocol == "anthropic":
             self._handle_anthropic_event(data)
         elif self.protocol == "gemini":
@@ -177,7 +253,30 @@ class StreamUsageAccumulator:
 
     def _handle_openai_event(self, data: dict[str, Any]) -> None:
         self._update_usage_from_payload(data)
+        # Chat Completions sends a usage-only chunk after all choices finish.
+        usage = data.get("usage")
+        choices = data.get("choices")
+        terminal_choices = choices == [] or (
+            isinstance(choices, list) and bool(choices)
+            and all(
+                isinstance(choice, dict) and choice.get("finish_reason") is not None
+                for choice in choices
+            )
+        )
+        if isinstance(usage, dict) and terminal_choices:
+            self._openai_usage = (
+                type(usage.get("prompt_tokens")) is int
+                and type(usage.get("completion_tokens")) is int
+                and min(usage["prompt_tokens"], usage["completion_tokens"]) >= 0
+            )
+        if data.get("type") == "response.completed":
+            response = data.get('response')
+            usage = response.get('usage') if isinstance(response, dict) else None
+            # Responses terminates here; it does not send Chat Completions' [DONE].
+            self._final_usage = isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ('input_tokens', 'output_tokens'))
 
+        if data.get('type') == 'response.output_text.delta' and isinstance(data.get('delta'), str):
+            self._text_parts.append(data['delta'])
         choices = data.get("choices")
         if not isinstance(choices, list):
             return
@@ -247,6 +346,19 @@ class StreamUsageAccumulator:
     def _handle_anthropic_event(self, data: dict[str, Any]) -> None:
         event_type = data.get("type")
         self._update_usage_from_payload(data)
+        if event_type == 'message_start':
+            usage = (data.get('message') or {}).get('usage') or {}
+            self._anthropic_input_valid = (
+                type(usage.get('input_tokens')) is int and usage['input_tokens'] >= 0
+                and all(type(usage.get(k, 0)) is int and usage.get(k, 0) >= 0 for k in ('cache_read_input_tokens', 'cache_creation_input_tokens'))
+            )
+        if event_type == "message_delta" and isinstance(data.get("usage"), dict):
+            self._anthropic_delta = (
+                type(data["usage"].get("output_tokens")) is int
+                and data["usage"]["output_tokens"] >= 0
+            )
+        elif event_type == "message_stop":
+            self._final_usage = self._anthropic_delta and self._anthropic_input_valid
 
         if event_type == "content_block_start":
             index = data.get("index")
@@ -271,7 +383,7 @@ class StreamUsageAccumulator:
             if isinstance(delta, dict):
                 delta_type = delta.get("type")
 
-                if delta_type == "text_delta":
+                if delta_type in (None, "text_delta"):
                     text = delta.get("text")
                     if isinstance(text, str) and text:
                         self._text_parts.append(text)
@@ -280,6 +392,7 @@ class StreamUsageAccumulator:
                     thinking = delta.get("thinking")
                     if isinstance(thinking, str) and thinking:
                         self._thinking_parts.append(thinking)
+
 
                 # Handle tool arguments streaming
                 elif delta_type == "input_json_delta" and isinstance(index, int):
@@ -330,7 +443,7 @@ class StreamUsageAccumulator:
         details = extract_usage_details(data)
         if not details:
             return
-        self._usage_details = details
+        self._usage_details = _merge_usage_details(self._usage_details, details)
         if details.output_tokens is not None:
             self._upstream_output_tokens = details.output_tokens
         if details.input_tokens is not None:

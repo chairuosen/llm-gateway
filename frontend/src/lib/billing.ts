@@ -7,7 +7,7 @@ export type BillingMode = 'token_flat' | 'token_tiered' | 'per_request' | 'per_i
 
 /**
  * Returns the allowed billing modes for a given model type.
- * - chat / embedding: token_flat, token_tiered, per_request
+ * - chat / embedding / jev: token_flat, token_tiered, per_request
  * - images: per_image, token_flat
  * - undefined (no model type): all modes (for backwards compat)
  */
@@ -15,7 +15,9 @@ export function getBillingModesForModelType(modelType?: string): BillingMode[] {
   if (modelType === 'images') {
     return ['per_image', 'token_flat'];
   }
-  if (modelType === 'chat' || modelType === 'embedding') {
+  // Jev bills on input tokens (output is free upstream), so it uses the
+  // same token-based modes as chat; per-image makes no sense for it.
+  if (modelType === 'chat' || modelType === 'embedding' || modelType === 'jev') {
     return ['per_request', 'token_flat', 'token_tiered'];
   }
   // No model type specified → show all (e.g. in bulk upgrade dialog)
@@ -33,10 +35,12 @@ export interface BillingSubmitData {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled: boolean | null;
   cached_input_price: number | null;
+  cache_creation_input_price: number | null;
   cached_output_price: number | null;
 }
 
@@ -46,9 +50,10 @@ interface BillingFormValues {
   output_price: string;
   per_request_price: string;
   per_image_price: string;
-  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cached_output_price: string }>;
+  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cache_creation_input_price: string; cached_output_price: string }>;
   cache_billing_enabled: boolean;
   cached_input_price: string;
+  cache_creation_input_price: string;
   cached_output_price: string;
 }
 
@@ -70,6 +75,7 @@ export function buildBillingSubmitData(
       tiered_pricing: null,
       cache_billing_enabled: null,
       cached_input_price: null,
+      cache_creation_input_price: null,
       cached_output_price: null,
     };
   }
@@ -87,6 +93,7 @@ export function buildBillingSubmitData(
       tiered_pricing: null,
       cache_billing_enabled: null,
       cached_input_price: null,
+      cache_creation_input_price: null,
       cached_output_price: null,
     };
   }
@@ -102,6 +109,7 @@ export function buildBillingSubmitData(
       tiered_pricing: null,
       cache_billing_enabled: null,
       cached_input_price: null,
+      cache_creation_input_price: null,
       cached_output_price: null,
     };
   }
@@ -117,6 +125,8 @@ export function buildBillingSubmitData(
           output_price: Number(t.output_price || '0'),
           cached_input_price: values.cache_billing_enabled && t.cached_input_price.trim()
             ? Number(t.cached_input_price) : null,
+          cache_creation_input_price: values.cache_billing_enabled && t.cache_creation_input_price.trim()
+            ? Number(t.cache_creation_input_price) : null,
           cached_output_price: values.cache_billing_enabled && t.cached_output_price.trim()
             ? Number(t.cached_output_price) : null,
         };
@@ -127,6 +137,7 @@ export function buildBillingSubmitData(
       output_price: null,
       cache_billing_enabled: values.cache_billing_enabled || null,
       cached_input_price: null,
+      cache_creation_input_price: null,
       cached_output_price: null,
     };
   }
@@ -144,6 +155,8 @@ export function buildBillingSubmitData(
     cache_billing_enabled: values.cache_billing_enabled || null,
     cached_input_price: values.cache_billing_enabled && values.cached_input_price.trim()
       ? Number(values.cached_input_price) : null,
+    cache_creation_input_price: values.cache_billing_enabled && values.cache_creation_input_price.trim()
+      ? Number(values.cache_creation_input_price) : null,
     cached_output_price: values.cache_billing_enabled && values.cached_output_price.trim()
       ? Number(values.cached_output_price) : null,
   };

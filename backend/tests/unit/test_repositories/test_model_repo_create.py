@@ -9,8 +9,15 @@ when creating a model mapping.
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import text
 
-from app.domain.model import ModelMappingCreate, TokenTierPrice
+from app.common.errors import ConflictError
+from app.domain.model import (
+    LatencyRoutingConfig,
+    ModelMappingCreate,
+    ModelMappingUpdate,
+    TokenTierPrice,
+)
 from app.repositories.sqlalchemy.model_repo import SQLAlchemyModelRepository
 
 
@@ -34,6 +41,54 @@ class TestCreateMappingPersistsPricingFields:
         assert result.billing_mode == "token_flat"
         assert result.input_price == 5.0
         assert result.output_price == 15.0
+
+    async def test_create_mapping_persists_disable_thinking(self, model_repo):
+        data = ModelMappingCreate(
+            requested_model="test-disable-thinking",
+            disable_thinking=True,
+        )
+
+        result = await model_repo.create_mapping(data)
+        fetched = await model_repo.get_mapping("test-disable-thinking")
+
+        assert result.disable_thinking is True
+        assert fetched is not None
+        assert fetched.disable_thinking is True
+
+    async def test_create_and_update_latency_routing_roundtrip(self, model_repo):
+        data = ModelMappingCreate(
+            requested_model="test-latency-routing",
+            latency_routing=LatencyRoutingConfig(
+                enabled=True,
+                ttft_threshold_ms=2500,
+                min_samples=8,
+                breach_count=2,
+                penalty_weight_percent=25,
+                cooldown_seconds=90,
+                recovery_count=4,
+            ),
+        )
+
+        created = await model_repo.create_mapping(data)
+        fetched = await model_repo.get_mapping("test-latency-routing")
+
+        assert created.latency_routing.enabled is True
+        assert fetched is not None
+        assert fetched.latency_routing.ttft_threshold_ms == 2500
+        assert fetched.latency_routing.penalty_weight_percent == 25
+
+        updated = await model_repo.update_mapping(
+            "test-latency-routing",
+            ModelMappingUpdate(
+                latency_routing=LatencyRoutingConfig(
+                    enabled=False,
+                    ttft_threshold_ms=4000,
+                )
+            ),
+        )
+        assert updated is not None
+        assert updated.latency_routing.enabled is False
+        assert updated.latency_routing.ttft_threshold_ms == 4000
 
     async def test_create_mapping_persists_token_tiered(self, model_repo):
         data = ModelMappingCreate(
@@ -145,3 +200,43 @@ class TestCreateMappingPersistsPricingFields:
         assert result.tiered_pricing is None
         assert result.per_request_price is None
         assert result.per_image_price is None
+
+    async def test_create_mapping_persists_alias_target(self, model_repo):
+        await model_repo.create_mapping(
+            ModelMappingCreate(requested_model="gpt-4o", model_type="chat")
+        )
+        data = ModelMappingCreate(
+            requested_model="gpt-latest",
+            model_type="alias",
+            alias_target_model="gpt-4o",
+        )
+
+        result = await model_repo.create_mapping(data)
+        fetched = await model_repo.get_mapping("gpt-latest")
+
+        assert result.model_type == "alias"
+        assert result.alias_target_model == "gpt-4o"
+        assert fetched is not None
+        assert fetched.alias_target_model == "gpt-4o"
+
+    async def test_delete_mapping_translates_alias_reference_constraint(self, model_repo):
+        await model_repo.session.execute(text("PRAGMA foreign_keys=ON"))
+        await model_repo.create_mapping(
+            ModelMappingCreate(requested_model="constraint-real", model_type="chat")
+        )
+        await model_repo.create_mapping(
+            ModelMappingCreate(
+                requested_model="constraint-alias",
+                model_type="alias",
+                alias_target_model="constraint-real",
+            )
+        )
+
+        with pytest.raises(ConflictError) as exc_info:
+            await model_repo.delete_mapping("constraint-real")
+
+        assert exc_info.value.code == "model_referenced_by_alias"
+        assert await model_repo.get_mapping("constraint-real") is not None
+
+        await model_repo.delete_mapping("constraint-alias")
+        await model_repo.delete_mapping("constraint-real")

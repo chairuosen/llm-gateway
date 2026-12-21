@@ -28,6 +28,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.common.encryption import decrypt, encrypt, is_encrypted
 from app.common.time import utc_now_naive
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,10 @@ class ServiceProvider(Base):
     proxy_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     # Proxy URL (schema://auth@host:port)
     proxy_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # No-response timeout for upstream model requests, in seconds
+    response_timeout_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1800
+    )
     # Is Active
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Creation Time
@@ -141,10 +146,22 @@ class ModelMapping(Base):
     )
     # Selection strategy: round_robin / cost_first / priority
     strategy: Mapped[str] = mapped_column(String(50), default="round_robin")
-    # Model type: chat / speech / transcription / embedding / images
+    # Model type: chat / speech / transcription / embedding / images / alias
     model_type: Mapped[str] = mapped_column(String(50), default="chat")
+    # Real requested model referenced when model_type == alias
+    alias_target_model: Mapped[Optional[str]] = mapped_column(
+        String(100),
+        ForeignKey(
+            "model_mappings.requested_model",
+            name="fk_model_mappings_alias_target",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
     # Model-level matching rules (JSON format)
     matching_rules: Mapped[Optional[dict]] = mapped_column(SQLiteJSON, nullable=True)
+    # Streaming time-to-first-text based routing policy.
+    latency_routing: Mapped[Optional[dict]] = mapped_column(SQLiteJSON, nullable=True)
     # Model capabilities description (JSON format)
     capabilities: Mapped[Optional[dict]] = mapped_column(SQLiteJSON, nullable=True)
     # Default pricing (USD per 1,000,000 tokens)
@@ -159,12 +176,16 @@ class ModelMapping(Base):
     cache_billing_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     cached_input_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     cached_output_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
-    # Anthropic prompt cache creation price (USD per 1M tokens).
-    # Charged when tokens are written to the prompt cache for the first time.
-    # Typically ~25% more than input_price (e.g. $3.75/1M vs $3/1M for claude-3-5-sonnet).
-    cache_creation_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
+    # Cache creation (cache WRITE) price, applied to cache_creation_input_tokens.
+    cache_creation_input_price: Mapped[Optional[float]] = mapped_column(
+        Numeric(12, 4), nullable=True
+    )
     # Is Active
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Force provider-specific thinking/reasoning controls off for this model.
+    disable_thinking: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     # Creation Time
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now_naive, nullable=False
@@ -226,16 +247,22 @@ class ModelMappingProvider(Base):
     cache_billing_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     cached_input_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     cached_output_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
-    # Anthropic prompt cache creation price (USD per 1M tokens).
-    # Charged when tokens are written to the prompt cache for the first time.
-    # Typically ~25% more than input_price (e.g. $3.75/1M vs $3/1M for claude-3-5-sonnet).
-    cache_creation_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
+    # Cache creation (cache WRITE) price, applied to cache_creation_input_tokens.
+    cache_creation_input_price: Mapped[Optional[float]] = mapped_column(
+        Numeric(12, 4), nullable=True
+    )
     # Priority (Lower value means higher priority)
     priority: Mapped[int] = mapped_column(Integer, default=0)
     # Weight (Used for weighted round-robin, currently unused)
     weight: Mapped[int] = mapped_column(Integer, default=1)
     # Is Active
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Temporary pause window end (UTC, naive). When set to a future time, this
+    # mapping is still a candidate but scheduled last (after all non-paused
+    # mappings). NULL or a past value means normally available.
+    paused_until: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
     # Creation Time
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now_naive, nullable=False
@@ -244,7 +271,7 @@ class ModelMappingProvider(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False
     )
-    
+
     # Relationships
     provider: Mapped["ServiceProvider"] = relationship(
         "ServiceProvider", back_populates="model_mappings"
@@ -270,6 +297,19 @@ class ApiKey(Base):
     key_value: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
     # Is Active
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Whether to record request detail payload (bodies & headers) for this key.
+    # When False, request_log_details bodies/headers are not stored; main-table
+    # metadata (tokens, cost, timing, status, model, etc.) is always recorded.
+    record_details: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default="1"
+    )
+    # Whether this key is granted MCP admin capability.
+    # WARNING: A key with is_mcp_admin=True has administrator-level access via
+    # the MCP interface (read all request/response logs, provider configs, and
+    # manage API keys). Grant it only to trusted automation agents.
+    is_mcp_admin: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="0"
+    )
     # Creation Time
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now_naive, nullable=False
@@ -307,14 +347,18 @@ class RequestLog(Base):
     )
     # API Key Name (Redundant field for easy querying)
     api_key_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    if get_settings().COMMERCIAL_ENABLED:
+        commercial_user_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+    # User ID from X-User-ID request header
+    user_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     # Requested Model Name
     requested_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # Model name after resolving an alias, before provider mapping
+    resolved_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     # Target Model Name (Actually forwarded model)
     target_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
-    # Provider ID
-    provider_id: Mapped[Optional[int]] = mapped_column(
-        Integer, ForeignKey("service_providers.id"), nullable=True
-    )
+    # Historical provider reference. Intentionally not a foreign key so logs survive provider deletion.
+    provider_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # Provider Name (Redundant field)
     provider_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     # Retry Count
@@ -329,10 +373,10 @@ class RequestLog(Base):
     input_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # Output Token Count
     output_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    # Cache read token count (Anthropic: cache_read_input_tokens)
     cache_read_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    # Cache creation token count (Anthropic: cache_creation_input_tokens)
     cache_creation_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Legacy write-only breakdown. New upstream costs combine reads and writes.
+    cache_creation_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     # Cost fields (USD, 4 decimals)
     total_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     input_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
@@ -340,8 +384,6 @@ class RequestLog(Base):
     # Cached cost fields (USD, 4 decimals)
     cached_input_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     cached_output_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
-    # Anthropic cache creation cost (USD, 4 decimals)
-    cache_creation_cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 4), nullable=True)
     # Price source: SupplierOverride / ModelFallback / DefaultZero
     price_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     # Request Headers (JSON format, sanitized)
@@ -362,8 +404,13 @@ class RequestLog(Base):
     trace_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     # Is Stream Request
     is_stream: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Is Request Completed (False = still in progress, True = completed or failed)
+    is_completed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    completion_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # Request path (e.g., /v1/chat/completions)
     request_path: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    # Original request URL used by the client
+    request_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
     # Request HTTP method (e.g., POST)
     request_method: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
     # Upstream URL (full URL sent to provider)
@@ -377,9 +424,6 @@ class RequestLog(Base):
     converted_request_body: Mapped[Optional[dict]] = mapped_column(SQLiteJSON, nullable=True)
     # Upstream response body (original response before protocol conversion)
     upstream_response_body: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # Request status: 'in_progress' while request is active, 'completed' after it finishes
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="completed")
-
     # Indices for optimizing queries
     __table_args__ = (
         Index("idx_request_logs_time", "request_time"),
@@ -387,9 +431,15 @@ class RequestLog(Base):
         Index("idx_request_logs_time_provider", "request_time", "provider_id"),
         Index("idx_request_logs_time_status", "request_time", "response_status"),
         Index("idx_request_logs_time_apikey", "request_time", "api_key_id"),
+        Index("idx_request_logs_time_user_id", "request_time", "user_id"),
         Index("idx_request_logs_model", "requested_model"),
         Index("idx_request_logs_api_key", "api_key_id"),
-        Index("idx_request_logs_status", "status"),
+        Index("idx_request_logs_user_id", "user_id"),
+        Index("idx_request_logs_trace_id_id", "trace_id", "id"),
+        # Supports the log list ORDER BY, which leads with is_completed (to keep
+        # in-progress requests on page 1) then falls back to request_time.
+        Index("idx_request_logs_completed_time", "is_completed", "request_time"),
+        Index("idx_request_logs_completion_deadline", "is_completed", "completion_deadline"),
     )
 
     # Relationships

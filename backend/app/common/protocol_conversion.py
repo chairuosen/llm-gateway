@@ -17,9 +17,17 @@ Main entry points:
 from __future__ import annotations
 
 import logging
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Optional
+from urllib.parse import urlsplit
 
 from app.common.errors import ServiceError
+from app.common.reasoning import (
+    ANTHROPIC_THINKING_STYLE_ADAPTIVE,
+    ANTHROPIC_THINKING_STYLE_OPTION,
+    normalize_reasoning_for_dashscope,
+    normalize_reasoning_for_deepseek,
+)
 
 # Import from new modular architecture
 from app.common.protocol import (
@@ -42,10 +50,15 @@ from app.common.protocol import (
 )
 from app.common.provider_protocols import (
     ANTHROPIC_PROTOCOL,
+    DEEPSEEK_PROTOCOL,
     IMPLEMENTATION_PROTOCOLS,
     OPENAI_PROTOCOL,
     OPENAI_RESPONSES_PROTOCOL,
+    normalize_frontend_protocol,
     resolve_implementation_protocol,
+    uses_adaptive_thinking,
+    uses_dashscope_thinking,
+    uses_deepseek_compatible_thinking,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,6 +104,38 @@ def _apply_image_defaults(path: str, body: dict[str, Any]) -> None:
         body.setdefault("response_format", "b64_json")
 
 
+def _restrict_tool_choice_to_auto_or_none(body: dict[str, Any]) -> None:
+    """MiniMax's Anthropic API only accepts tool_choice `auto`/`none`."""
+    tool_choice = body.get("tool_choice")
+    if isinstance(tool_choice, dict) and tool_choice.get("type") in ("any", "tool"):
+        body["tool_choice"] = {"type": "auto"}
+
+
+def _has_thinking_setting(body: dict[str, Any]) -> bool:
+    reasoning = body.get("reasoning")
+    return (
+        body.get("thinking") is not None
+        or body.get("reasoning_effort") is not None
+        or (isinstance(reasoning, dict) and reasoning.get("effort") is not None)
+    )
+
+
+def _deepseek_requires_function_call(body: dict[str, Any]) -> bool:
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        return choice.get("type") == "function"
+    if choice != "required":
+        return False
+
+    # DeepSeek treats `required` as `auto` when its built-in web tools are present.
+    tools = body.get("tools")
+    return not isinstance(tools, list) or not any(
+        isinstance(tool, dict)
+        and tool.get("type") in ("deepseek_web_search", "deepseek_read_url")
+        for tool in tools
+    )
+
+
 def convert_request_for_supplier(
     *,
     request_protocol: str,
@@ -99,6 +144,7 @@ def convert_request_for_supplier(
     body: dict[str, Any],
     target_model: str,
     options: Optional[dict[str, Any]] = None,
+    supplier_base_url: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Convert user request protocol to supplier protocol request body/path.
@@ -114,6 +160,7 @@ def convert_request_for_supplier(
         path: Original request path
         body: Request body in user protocol format
         target_model: Target model name for the supplier
+        supplier_base_url: Base URL of the selected supplier
 
     Returns:
         tuple[str, dict]: (target_path, converted_body)
@@ -122,6 +169,13 @@ def convert_request_for_supplier(
         ServiceError: If conversion fails or is not supported
     """
     try:
+        supplier_frontend_protocol = normalize_frontend_protocol(supplier_protocol)
+        if uses_adaptive_thinking(supplier_frontend_protocol):
+            options = {
+                **(options or {}),
+                ANTHROPIC_THINKING_STYLE_OPTION: ANTHROPIC_THINKING_STYLE_ADAPTIVE,
+            }
+
         # Normalize protocols
         request_protocol = normalize_protocol(request_protocol)
         supplier_protocol = normalize_protocol(supplier_protocol)
@@ -136,9 +190,56 @@ def convert_request_for_supplier(
             options=options,
         )
 
-        _apply_image_defaults(result.path, result.body)
+        converted_body = result.body
+        if uses_deepseek_compatible_thinking(supplier_frontend_protocol):
+            converted_body = normalize_reasoning_for_deepseek(
+                converted_body,
+                source_body=body,
+            )
+        elif uses_dashscope_thinking(supplier_frontend_protocol):
+            converted_body = normalize_reasoning_for_dashscope(
+                converted_body,
+                source_body=body,
+            )
 
-        return result.path, result.body
+        if (
+            result.path == "/v1/chat/completions"
+            and _deepseek_requires_function_call(converted_body)
+            and not _has_thinking_setting(body)
+            and not _has_thinking_setting(converted_body)
+            and (
+                supplier_frontend_protocol == DEEPSEEK_PROTOCOL
+                or (
+                    supplier_frontend_protocol == OPENAI_PROTOCOL
+                    and urlsplit(supplier_base_url or "").hostname == "api.deepseek.com"
+                )
+            )
+        ):
+            # DeepSeek defaults to thinking mode, which rejects forced functions.
+            converted_body["thinking"] = {"type": "disabled"}
+
+        if uses_adaptive_thinking(supplier_frontend_protocol):
+            _restrict_tool_choice_to_auto_or_none(converted_body)
+
+        _apply_image_defaults(result.path, converted_body)
+
+        # GPT-5 chat completions reject the legacy token limit, including
+        # limits injected by provider defaults during identity conversion.
+        if (
+            supplier_protocol == OPENAI_PROTOCOL
+            and result.path == "/v1/chat/completions"
+            and (target_model == "gpt-5" or target_model.startswith(("gpt-5-", "gpt-5.")))
+            and "max_tokens" in converted_body
+        ):
+            legacy_limit = converted_body.pop("max_tokens")
+            if converted_body.get("max_completion_tokens") is None:
+                converted_body["max_completion_tokens"] = legacy_limit
+
+        # Apply after conversion, which may strip OpenAI stream options.
+        from app.services.commercial import request_id, apply_stream_usage
+        if request_id.get():
+            converted_body = apply_stream_usage(converted_body, supplier_protocol, options)
+        return result.path, converted_body
 
     except UnsupportedConversionError as e:
         raise ServiceError(
@@ -273,16 +374,19 @@ async def convert_stream_for_user(
 
         # Use new conversion module
         # Note: For stream conversion, we convert FROM supplier TO user request protocol
-        async for chunk in _convert_stream(
-            source_protocol=supplier_protocol,
-            target_protocol=request_protocol,
-            upstream=upstream,
-            model=model,
-            options={"input_tokens": input_tokens}
-            if input_tokens is not None
-            else None,
-        ):
-            yield chunk
+        async with aclosing(
+            _convert_stream(
+                source_protocol=supplier_protocol,
+                target_protocol=request_protocol,
+                upstream=upstream,
+                model=model,
+                options=(
+                    {"input_tokens": input_tokens} if input_tokens is not None else None
+                ),
+            )
+        ) as converted:
+            async for chunk in converted:
+                yield chunk
 
     except UnsupportedConversionError as e:
         raise ServiceError(

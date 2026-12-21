@@ -5,10 +5,10 @@
 
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useTranslations } from 'next-intl';
-import { useForm, Controller, useFieldArray } from 'react-hook-form';
+import { useForm, Controller, useFieldArray, useWatch } from 'react-hook-form';
 import {
   Dialog,
   DialogContent,
@@ -18,6 +18,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -41,15 +42,17 @@ import { BillingDisplay } from '@/components/models/BillingDisplay';
 import { ModelProviderBillingFields } from '@/components/models/ModelProviderBillingFields';
 import { toast } from 'sonner';
 import { getModelProviderPricingHistory } from '@/lib/api';
+import { getPriceHistoryFormValues } from '@/lib/modelProviderPricingHistory';
 import { useProviderModels } from '@/lib/hooks';
 import { getProviderProtocolLabel, useProviderProtocolConfigs } from '@/lib/providerProtocols';
+import { filterProvidersForModelType } from '@/lib/modelProtocol';
 import {
   ModelMappingProvider,
   ModelMappingProviderCreate,
   ModelMappingProviderUpdate,
   ModelProviderPricingHistoryItem,
   ModelType,
-  Provider,
+  ProviderName,
   RuleSet,
 } from '@/types';
 
@@ -61,7 +64,7 @@ interface ModelProviderFormProps {
   /** Current requested model name */
   requestedModel: string;
   /** Available provider list */
-  providers: Provider[];
+  providers: ProviderName[];
   /** Default prices from model fallback (for create mode prefill) */
   defaultPrices?: { input_price?: number | null; output_price?: number | null };
   /** Mapping data for edit mode */
@@ -88,10 +91,11 @@ interface FormData {
   // per_image
   per_image_price: string;
   // token_tiered
-  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cached_output_price: string }>;
+  tiers: Array<{ max_input_tokens: string; input_price: string; output_price: string; cached_input_price: string; cache_creation_input_price: string; cached_output_price: string }>;
   // cache billing
   cache_billing_enabled: boolean;
   cached_input_price: string;
+  cache_creation_input_price: string;
   cached_output_price: string;
   priority: number;
   weight: number;
@@ -115,6 +119,27 @@ export function ModelProviderForm({
   const t = useTranslations('models');
   const tCommon = useTranslations('common');
   const { configs: protocolConfigs } = useProviderProtocolConfigs();
+  // Only providers whose protocol can serve this model type may be bound.
+  // A Jev model requires a Jev provider and vice versa; the backend rejects
+  // any other pairing, so never offer it here.
+  const compatibleProviders = useMemo(
+    () => filterProvidersForModelType(providers, modelType),
+    [providers, modelType],
+  );
+  const hasIncompatibleProviders = providers.length > compatibleProviders.length;
+  // In edit mode the provider is fixed and the select is disabled, so always
+  // keep the bound provider in the list — otherwise a legacy binding created
+  // before this rule existed would render as an empty field.
+  const selectableProviders = useMemo(() => {
+    if (!mapping) {
+      return compatibleProviders;
+    }
+    if (compatibleProviders.some((provider) => provider.id === mapping.provider_id)) {
+      return compatibleProviders;
+    }
+    const bound = providers.find((provider) => provider.id === mapping.provider_id);
+    return bound ? [bound, ...compatibleProviders] : compatibleProviders;
+  }, [compatibleProviders, mapping, providers]);
   // Check if edit mode
   const isEdit = !!mapping;
   
@@ -124,7 +149,6 @@ export function ModelProviderForm({
     handleSubmit,
     reset,
     setValue,
-    watch,
     control,
     formState: { errors },
   } = useForm<FormData>({
@@ -137,9 +161,10 @@ export function ModelProviderForm({
       output_price: '',
       per_request_price: '',
       per_image_price: '',
-      tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cached_output_price: '' }],
+      tiers: [{ max_input_tokens: '32768', input_price: '', output_price: '', cached_input_price: '', cache_creation_input_price: '', cached_output_price: '' }],
       cache_billing_enabled: false,
       cached_input_price: '',
+      cache_creation_input_price: '',
       cached_output_price: '',
       priority: 0,
       weight: 1,
@@ -152,14 +177,19 @@ export function ModelProviderForm({
     name: 'tiers',
   });
 
-  const providerId = watch('provider_id');
-  const isActive = watch('is_active');
-  const billingMode = watch('billing_mode');
-  const cacheBillingEnabled = watch('cache_billing_enabled');
-  const targetModelName = watch('target_model_name');
-  const supportsBilling = modelType === 'chat' || modelType === 'embedding' || modelType === 'images';
+  const providerId = useWatch({ control, name: 'provider_id' });
+  const isActive = useWatch({ control, name: 'is_active' });
+  const billingMode = useWatch({ control, name: 'billing_mode' });
+  const cacheBillingEnabled = useWatch({ control, name: 'cache_billing_enabled' });
+  const targetModelName = useWatch({ control, name: 'target_model_name' });
+  const supportsBilling =
+    modelType === 'chat' ||
+    modelType === 'embedding' ||
+    modelType === 'images' ||
+    modelType === 'jev';
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [providerModelDialogOpen, setProviderModelDialogOpen] = useState(false);
+  const [providerModelSearch, setProviderModelSearch] = useState('');
   const [selectedProviderModel, setSelectedProviderModel] = useState('');
   const [historyLoading, setHistoryLoading] = useState(false);
   const [priceHistoryDialogOpen, setPriceHistoryDialogOpen] = useState(false);
@@ -168,6 +198,15 @@ export function ModelProviderForm({
   );
   const [selectedPriceHistoryId, setSelectedPriceHistoryId] = useState<number | null>(null);
   const providerModelQuery = useProviderModels(Number(providerId), { enabled: false });
+  const filteredProviderModels = useMemo(() => {
+    const keyword = providerModelSearch.trim().toLowerCase();
+    if (!keyword) {
+      return providerModels;
+    }
+    return providerModels.filter((modelName) => modelName.toLowerCase().includes(keyword));
+  }, [providerModelSearch, providerModels]);
+  const canUseSelectedProviderModel =
+    !!selectedProviderModel && filteredProviderModels.includes(selectedProviderModel);
 
   // Fill form data in edit mode
   useEffect(() => {
@@ -206,6 +245,7 @@ export function ModelProviderForm({
             : String(mapping.per_image_price),
         cache_billing_enabled: !!mapping.cache_billing_enabled,
         cached_input_price: mapping.cached_input_price === null || mapping.cached_input_price === undefined ? '' : String(mapping.cached_input_price),
+        cache_creation_input_price: mapping.cache_creation_input_price === null || mapping.cache_creation_input_price === undefined ? '' : String(mapping.cache_creation_input_price),
         cached_output_price: mapping.cached_output_price === null || mapping.cached_output_price === undefined ? '' : String(mapping.cached_output_price),
         tiers:
           mapping.tiered_pricing && mapping.tiered_pricing.length > 0
@@ -217,6 +257,7 @@ export function ModelProviderForm({
                 input_price: String(t.input_price),
                 output_price: String(t.output_price),
                 cached_input_price: t.cached_input_price === null || t.cached_input_price === undefined ? '' : String(t.cached_input_price),
+                cache_creation_input_price: t.cache_creation_input_price === null || t.cache_creation_input_price === undefined ? '' : String(t.cache_creation_input_price),
                 cached_output_price: t.cached_output_price === null || t.cached_output_price === undefined ? '' : String(t.cached_output_price),
               }))
             : [
@@ -231,6 +272,7 @@ export function ModelProviderForm({
                       ? '0'
                       : String(mapping.output_price),
                   cached_input_price: '',
+                  cache_creation_input_price: '',
                   cached_output_price: '',
                 },
               ],
@@ -262,11 +304,13 @@ export function ModelProviderForm({
             input_price: fallbackInputPrice,
             output_price: fallbackOutputPrice,
             cached_input_price: '',
+            cache_creation_input_price: '',
             cached_output_price: '',
           },
         ],
         cache_billing_enabled: false,
         cached_input_price: '',
+        cache_creation_input_price: '',
         cached_output_price: '',
         priority: 0,
         weight: 1,
@@ -292,12 +336,13 @@ export function ModelProviderForm({
     }
     const models = data.models || [];
     setProviderModels(models);
+    setProviderModelSearch('');
     setSelectedProviderModel(models[0] || '');
     setProviderModelDialogOpen(true);
   };
 
   const handleConfirmProviderModel = () => {
-    if (!selectedProviderModel) {
+    if (!canUseSelectedProviderModel) {
       return;
     }
     setValue('target_model_name', selectedProviderModel, {
@@ -308,35 +353,17 @@ export function ModelProviderForm({
   };
 
   const applyPriceHistory = (item: ModelProviderPricingHistoryItem) => {
-    const resolvedBillingMode = (item.billing_mode || 'token_flat') as FormData['billing_mode'];
-    setValue('billing_mode', resolvedBillingMode);
-    if (resolvedBillingMode === 'per_request') {
-      setValue('per_request_price', String(item.per_request_price ?? 0));
-      return;
-    }
-    if (resolvedBillingMode === 'per_image') {
-      setValue('per_image_price', String(item.per_image_price ?? 0));
-      return;
-    }
-    if (resolvedBillingMode === 'token_tiered') {
-      const tiers =
-        item.tiered_pricing && item.tiered_pricing.length > 0
-          ? item.tiered_pricing.map((tier) => ({
-              max_input_tokens:
-                tier.max_input_tokens === null || tier.max_input_tokens === undefined
-                  ? ''
-                  : String(tier.max_input_tokens),
-              input_price: String(tier.input_price ?? 0),
-              output_price: String(tier.output_price ?? 0),
-              cached_input_price: '',
-              cached_output_price: '',
-            }))
-          : [{ max_input_tokens: '', input_price: '0', output_price: '0', cached_input_price: '', cached_output_price: '' }];
-      setValue('tiers', tiers);
-      return;
-    }
-    setValue('input_price', String(item.input_price ?? 0));
-    setValue('output_price', String(item.output_price ?? 0));
+    const formValues = getPriceHistoryFormValues(item);
+    setValue('billing_mode', formValues.billing_mode as FormData['billing_mode']);
+    setValue('input_price', formValues.input_price);
+    setValue('output_price', formValues.output_price);
+    setValue('per_request_price', formValues.per_request_price);
+    setValue('per_image_price', formValues.per_image_price);
+    setValue('tiers', formValues.tiers);
+    setValue('cache_billing_enabled', formValues.cache_billing_enabled);
+    setValue('cached_input_price', formValues.cached_input_price);
+    setValue('cache_creation_input_price', formValues.cache_creation_input_price);
+    setValue('cached_output_price', formValues.cached_output_price);
   };
 
   const handleLoadPriceHistory = async () => {
@@ -407,6 +434,7 @@ export function ModelProviderForm({
           input_price: inputPrice,
           output_price: outputPrice,
           cached_input_price: data.cache_billing_enabled && t.cached_input_price.trim() ? Number(t.cached_input_price) : null,
+          cache_creation_input_price: data.cache_billing_enabled && t.cache_creation_input_price.trim() ? Number(t.cache_creation_input_price) : null,
           cached_output_price: data.cache_billing_enabled && t.cached_output_price.trim() ? Number(t.cached_output_price) : null,
         };
       });
@@ -429,8 +457,9 @@ export function ModelProviderForm({
           submitData.per_request_price = null;
           submitData.per_image_price = null;
           submitData.tiered_pricing = null;
-          submitData.cache_billing_enabled = null;
+          submitData.cache_billing_enabled = false;
           submitData.cached_input_price = null;
+          submitData.cache_creation_input_price = null;
           submitData.cached_output_price = null;
         } else if (billingMode === 'per_request') {
           const perReq = data.per_request_price.trim();
@@ -454,6 +483,7 @@ export function ModelProviderForm({
           submitData.output_price = null;
           submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
           submitData.cached_input_price = null;
+          submitData.cache_creation_input_price = null;
           submitData.cached_output_price = null;
         } else {
           const flat = buildFlatPricing();
@@ -464,6 +494,7 @@ export function ModelProviderForm({
           submitData.tiered_pricing = null;
           submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
           submitData.cached_input_price = data.cache_billing_enabled && data.cached_input_price.trim() ? Number(data.cached_input_price) : null;
+          submitData.cache_creation_input_price = data.cache_billing_enabled && data.cache_creation_input_price.trim() ? Number(data.cache_creation_input_price) : null;
           submitData.cached_output_price = data.cache_billing_enabled && data.cached_output_price.trim() ? Number(data.cached_output_price) : null;
         }
       } else {
@@ -497,8 +528,9 @@ export function ModelProviderForm({
           submitData.per_request_price = null;
           submitData.per_image_price = null;
           submitData.tiered_pricing = null;
-          submitData.cache_billing_enabled = null;
+          submitData.cache_billing_enabled = false;
           submitData.cached_input_price = null;
+          submitData.cache_creation_input_price = null;
           submitData.cached_output_price = null;
         } else if (billingMode === 'per_request') {
           const perReq = data.per_request_price.trim();
@@ -522,6 +554,7 @@ export function ModelProviderForm({
           submitData.output_price = null;
           submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
           submitData.cached_input_price = null;
+          submitData.cache_creation_input_price = null;
           submitData.cached_output_price = null;
         } else {
           const flat = buildFlatPricing();
@@ -532,6 +565,7 @@ export function ModelProviderForm({
           submitData.tiered_pricing = null;
           submitData.cache_billing_enabled = data.cache_billing_enabled ?? false;
           submitData.cached_input_price = data.cache_billing_enabled && data.cached_input_price.trim() ? Number(data.cached_input_price) : null;
+          submitData.cache_creation_input_price = data.cache_billing_enabled && data.cache_creation_input_price.trim() ? Number(data.cache_creation_input_price) : null;
           submitData.cached_output_price = data.cache_billing_enabled && data.cached_output_price.trim() ? Number(data.cached_output_price) : null;
         }
       } else {
@@ -570,15 +604,24 @@ export function ModelProviderForm({
             <Label>
               {t('providerForm.provider')} <span className="text-destructive">*</span>
             </Label>
-            {providers.length === 0 && !isEdit ? (
+            {selectableProviders.length === 0 && !isEdit ? (
               <div className="text-sm text-muted-foreground p-2 border rounded-md bg-muted/50">
-                {t.rich('providerForm.noProviders', {
-                  link: (chunks) => (
-                    <Link href="/providers" className="text-primary hover:underline mx-1">
-                      {chunks}
-                    </Link>
-                  ),
-                })}
+                {hasIncompatibleProviders
+                  ? t.rich('providerForm.noCompatibleProviders', {
+                      modelType,
+                      link: (chunks) => (
+                        <Link href="/providers" className="text-primary hover:underline mx-1">
+                          {chunks}
+                        </Link>
+                      ),
+                    })
+                  : t.rich('providerForm.noProviders', {
+                      link: (chunks) => (
+                        <Link href="/providers" className="text-primary hover:underline mx-1">
+                          {chunks}
+                        </Link>
+                      ),
+                    })}
               </div>
             ) : (
               <Select
@@ -590,15 +633,24 @@ export function ModelProviderForm({
                   <SelectValue placeholder={t('providerForm.selectProvider')} />
                 </SelectTrigger>
                 <SelectContent>
-                  {providers.map((provider) => (
+                  {selectableProviders.map((provider) => (
                     <SelectItem key={provider.id} value={String(provider.id)}>
-                      {provider.name} ({getProviderProtocolLabel(provider.protocol, protocolConfigs)})
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate">
+                          {provider.name} ({getProviderProtocolLabel(provider.protocol, protocolConfigs)})
+                        </span>
+                        {!provider.is_active && (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t('providerForm.providerDisabled')}
+                          </Badge>
+                        )}
+                      </span>
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             )}
-            {!providerId && !isEdit && providers.length > 0 && (
+            {!providerId && !isEdit && selectableProviders.length > 0 && (
               <p className="text-sm text-destructive">
                 {t('providerForm.selectProviderError')}
               </p>
@@ -732,14 +784,29 @@ export function ModelProviderForm({
             <DialogTitle>{t('providerForm.selectProviderModelTitle')}</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
+            <div className="space-y-2">
+              <Label htmlFor="provider-model-search">
+                {t('providerForm.providerModelSearch')}
+              </Label>
+              <Input
+                id="provider-model-search"
+                placeholder={t('providerForm.providerModelSearchPlaceholder')}
+                value={providerModelSearch}
+                onChange={(event) => setProviderModelSearch(event.target.value)}
+              />
+            </div>
             <div className="rounded-md border p-2 max-h-64 overflow-y-auto">
               {providerModels.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   {t('providerForm.noProviderModels')}
                 </p>
+              ) : filteredProviderModels.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  {t('providerForm.noProviderModelsMatched')}
+                </p>
               ) : (
                 <div className="space-y-1">
-                  {providerModels.map((modelName) => {
+                  {filteredProviderModels.map((modelName) => {
                     const isSelected = modelName === selectedProviderModel;
                     return (
                       <button
@@ -771,7 +838,7 @@ export function ModelProviderForm({
             <Button
               type="button"
               onClick={handleConfirmProviderModel}
-              disabled={!selectedProviderModel}
+              disabled={!canUseSelectedProviderModel}
             >
               {t('providerForm.useSelectedModel')}
             </Button>

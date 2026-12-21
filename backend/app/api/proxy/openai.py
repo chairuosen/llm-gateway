@@ -8,24 +8,28 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Header, Request, status
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
-from app.api.deps import CurrentApiKey, ModelServiceDep, ProxyServiceDep
-from app.common.errors import AppError, AuthenticationError
+from app.api.proxy.disconnect import until_disconnect
+from app.api.deps import check_model_access, CurrentApiKey, ModelServiceDep, ProxyServiceDep
+from app.common.errors import AppError
+from app.services.commercial import SettlingStreamingResponse as StreamingResponse
+from app.config import get_settings
 from app.common.proxy_headers import sanitize_upstream_response_headers
 
 
-def _check_model_access(api_key: CurrentApiKey, model_name: str | None) -> None:
-    """Check if the API key is allowed to access the requested model."""
-    if api_key.allowed_models and model_name:
-        if model_name not in api_key.allowed_models:
-            raise AuthenticationError(
-                message=f"[LLM-Gateway] API key '{api_key.key_name}' is not allowed to access model '{model_name}'",
-                code="model_not_allowed",
-            )
-
 router = APIRouter(tags=["Proxy - OpenAI"])
+
+
+def _with_trace_id_header(
+    headers: dict[str, str],
+    trace_id: str | None,
+) -> dict[str, str]:
+    merged = dict(headers)
+    if trace_id:
+        merged["x-lgw-trace-id"] = trace_id
+    return merged
 
 
 @router.get("/v1/models")
@@ -42,21 +46,32 @@ async def list_models(
         items, _total = await service.get_all_mappings(
             is_active=True, page=1, page_size=1000
         )
-        models = [
-            {
-                "id": item.requested_model,
-                "object": "model",
-                "owned_by": "system",
-            }
-            for item in items
-            if not api_key.allowed_models or item.requested_model in api_key.allowed_models
-        ]
+        if get_settings().COMMERCIAL_ENABLED and api_key.key_value.startswith("sha256:"):
+            from app.db.session import engine
+            from squirrel_commercial.pricing import read_price
+            from squirrel_commercial.core import BillingError
+            async with engine.connect() as c:
+                allowed = set()
+                for item in items:
+                    try:
+                        await read_price(c, item.requested_model)
+                    except BillingError:
+                        continue
+                    allowed.add(item.requested_model)
+            items = [item for item in items if item.requested_model in allowed]
         return {
             "object": "list",
-            "data": models,
+            "data": [
+                {
+                    "id": item.requested_model,
+                    "object": "model",
+                    "owned_by": "system",
+                }
+                for item in items if not getattr(api_key, "allowed_models", None) or item.requested_model in api_key.allowed_models
+            ],
         }
     except AppError as e:
-        return JSONResponse(content=e.to_dict(), status_code=e.status_code)
+        return JSONResponse(content=e.to_dict(), status_code=e.status_code, headers=getattr(e, 'headers', None))
 
 
 async def _handle_proxy_request_with_body(
@@ -70,7 +85,7 @@ async def _handle_proxy_request_with_body(
     Handle generic proxy request logic with an already parsed body.
     """
     try:
-        _check_model_access(api_key, body.get("model"))
+        check_model_access(api_key, body.get("model"))
         headers = dict(request.headers)
 
         # Determine if it's a streaming request
@@ -81,50 +96,70 @@ async def _handle_proxy_request_with_body(
                 initial_response,
                 stream_gen,
                 log_info,
-            ) = await service.process_request_stream(
-                api_key_id=api_key.id,
-                api_key_name=api_key.key_name,
-                request_protocol="openai",
-                path=path,
-                method=request.method,
-                headers=headers,
-                body=body,
+            ) = await until_disconnect(
+                request,
+                service.process_request_stream(
+                    api_key_id=api_key.id,
+                    api_key_name=api_key.key_name,
+                    record_details=api_key.record_details,
+                    request_protocol="openai",
+                    path=path,
+                    request_url=str(request.url),
+                    method=request.method,
+                    headers=headers,
+                    body=body,
+                ),
             )
 
             # If initial response is error, return directly
             if not initial_response.is_success:
+                await stream_gen.aclose()
                 content = initial_response.body
                 if isinstance(content, (dict, list)):
                     return JSONResponse(
                         content=content,
                         status_code=initial_response.status_code,
-                        headers=sanitize_upstream_response_headers(
-                            initial_response.headers
+                        headers=_with_trace_id_header(
+                            sanitize_upstream_response_headers(
+                                initial_response.headers
+                            ),
+                            log_info.get("trace_id") if log_info else None,
                         ),
                     )
                 return Response(
                     content=content,
                     status_code=initial_response.status_code,
-                    headers=sanitize_upstream_response_headers(
-                        initial_response.headers
+                    headers=_with_trace_id_header(
+                        sanitize_upstream_response_headers(
+                            initial_response.headers
+                        ),
+                        log_info.get("trace_id") if log_info else None,
                     ),
                 )
 
             return StreamingResponse(
                 stream_gen,
                 status_code=initial_response.status_code,
-                headers=sanitize_upstream_response_headers(initial_response.headers),
+                headers=_with_trace_id_header(
+                    sanitize_upstream_response_headers(initial_response.headers),
+                    log_info.get("trace_id") if log_info else None,
+                ),
                 media_type="text/event-stream",
             )
 
-        response, log_info = await service.process_request(
-            api_key_id=api_key.id,
-            api_key_name=api_key.key_name,
-            request_protocol="openai",
-            path=path,
-            method=request.method,
-            headers=headers,
-            body=body,
+        response, log_info = await until_disconnect(
+            request,
+            service.process_request(
+                api_key_id=api_key.id,
+                api_key_name=api_key.key_name,
+                record_details=api_key.record_details,
+                request_protocol="openai",
+                path=path,
+                request_url=str(request.url),
+                method=request.method,
+                headers=headers,
+                body=body,
+            ),
         )
 
         content = response.body
@@ -132,16 +167,22 @@ async def _handle_proxy_request_with_body(
             return JSONResponse(
                 content=content,
                 status_code=response.status_code,
-                headers=sanitize_upstream_response_headers(response.headers),
+                headers=_with_trace_id_header(
+                    sanitize_upstream_response_headers(response.headers),
+                    log_info.get("trace_id") if log_info else None,
+                ),
             )
         return Response(
             content=content,
             status_code=response.status_code,
-            headers=sanitize_upstream_response_headers(response.headers),
+            headers=_with_trace_id_header(
+                sanitize_upstream_response_headers(response.headers),
+                log_info.get("trace_id") if log_info else None,
+            ),
         )
 
     except AppError as e:
-        return JSONResponse(content=e.to_dict(), status_code=e.status_code)
+        return JSONResponse(content=e.to_dict(), status_code=e.status_code, headers=getattr(e, 'headers', None))
     except Exception as e:
         # Unexpected errors return 500
         import logging
@@ -374,7 +415,7 @@ async def _handle_proxy_request_openai_responses(
     """
     try:
         body = await request.json()
-        _check_model_access(api_key, body.get("model"))
+        check_model_access(api_key, body.get("model"))
         headers = dict(request.headers)
 
         is_stream = body.get("stream", False)
@@ -384,49 +425,69 @@ async def _handle_proxy_request_openai_responses(
                 initial_response,
                 stream_gen,
                 log_info,
-            ) = await service.process_request_stream(
-                api_key_id=api_key.id,
-                api_key_name=api_key.key_name,
-                request_protocol="openai_responses",
-                path=path,
-                method=request.method,
-                headers=headers,
-                body=body,
+            ) = await until_disconnect(
+                request,
+                service.process_request_stream(
+                    api_key_id=api_key.id,
+                    api_key_name=api_key.key_name,
+                    record_details=api_key.record_details,
+                    request_protocol="openai_responses",
+                    path=path,
+                    request_url=str(request.url),
+                    method=request.method,
+                    headers=headers,
+                    body=body,
+                ),
             )
 
             if not initial_response.is_success:
+                await stream_gen.aclose()
                 content = initial_response.body
                 if isinstance(content, (dict, list)):
                     return JSONResponse(
                         content=content,
                         status_code=initial_response.status_code,
-                        headers=sanitize_upstream_response_headers(
-                            initial_response.headers
+                        headers=_with_trace_id_header(
+                            sanitize_upstream_response_headers(
+                                initial_response.headers
+                            ),
+                            log_info.get("trace_id") if log_info else None,
                         ),
                     )
                 return Response(
                     content=content,
                     status_code=initial_response.status_code,
-                    headers=sanitize_upstream_response_headers(
-                        initial_response.headers
+                    headers=_with_trace_id_header(
+                        sanitize_upstream_response_headers(
+                            initial_response.headers
+                        ),
+                        log_info.get("trace_id") if log_info else None,
                     ),
                 )
 
             return StreamingResponse(
                 stream_gen,
                 status_code=initial_response.status_code,
-                headers=sanitize_upstream_response_headers(initial_response.headers),
+                headers=_with_trace_id_header(
+                    sanitize_upstream_response_headers(initial_response.headers),
+                    log_info.get("trace_id") if log_info else None,
+                ),
                 media_type="text/event-stream",
             )
 
-        response, log_info = await service.process_request(
-            api_key_id=api_key.id,
-            api_key_name=api_key.key_name,
-            request_protocol="openai_responses",
-            path=path,
-            method=request.method,
-            headers=headers,
-            body=body,
+        response, log_info = await until_disconnect(
+            request,
+            service.process_request(
+                api_key_id=api_key.id,
+                api_key_name=api_key.key_name,
+                record_details=api_key.record_details,
+                request_protocol="openai_responses",
+                path=path,
+                request_url=str(request.url),
+                method=request.method,
+                headers=headers,
+                body=body,
+            ),
         )
 
         content = response.body
@@ -434,16 +495,22 @@ async def _handle_proxy_request_openai_responses(
             return JSONResponse(
                 content=content,
                 status_code=response.status_code,
-                headers=sanitize_upstream_response_headers(response.headers),
+                headers=_with_trace_id_header(
+                    sanitize_upstream_response_headers(response.headers),
+                    log_info.get("trace_id") if log_info else None,
+                ),
             )
         return Response(
             content=content,
             status_code=response.status_code,
-            headers=sanitize_upstream_response_headers(response.headers),
+            headers=_with_trace_id_header(
+                sanitize_upstream_response_headers(response.headers),
+                log_info.get("trace_id") if log_info else None,
+            ),
         )
 
     except AppError as e:
-        return JSONResponse(content=e.to_dict(), status_code=e.status_code)
+        return JSONResponse(content=e.to_dict(), status_code=e.status_code, headers=getattr(e, 'headers', None))
     except Exception as e:
         import logging
 

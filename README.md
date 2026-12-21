@@ -48,6 +48,7 @@
 - **OpenAI Compatible**: Full support for `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/*`, `/v1/images/*`
 - **OpenAI Responses Compatible**: `/v1/responses` with streaming and tool-calls
 - **Anthropic Compatible**: Native support for `/v1/messages` endpoint
+- **Jev Compatible**: Pass-through support for the TypeSafe `/v1/systemone` evaluation endpoint
 - **Protocol Conversion**: Smoothly convert between OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages (requests, responses, and streaming), powered by the built-in `llm_api_converter`
 - **Streaming Support**: Full Server-Sent Events (SSE) support for real-time responses
 
@@ -69,6 +70,8 @@
 
 ### Comprehensive Observability
 
+- **Split Log Storage**: Summary fields stay in `request_logs`, while large request/response payloads are stored separately in `request_log_details` to reduce storage pressure and improve list-query performance
+- **Independent Detail Retention**: Request/response detail payloads can expire earlier than summary logs, so you can keep analytics longer without retaining heavy bodies forever
 - **Full Request/Response Capture**: Complete logging of request and response bodies (including streaming) to help debug issues and optimize AI system performance
 - **Token Tracking**: Automatic token counting using [tiktoken](https://github.com/openai/tiktoken)
 - **Latency Metrics**: First-byte delay and total response time
@@ -85,6 +88,13 @@ Built with **Next.js 16** + **TypeScript** + **shadcn/ui**:
 - Advanced log viewer with multi-dimensional filtering
 - Cost statistics and usage analytics
 
+### MCP Management Interface
+
+- Manage the gateway from AI agents over the **Model Context Protocol** (`/mcp`, Streamable HTTP)
+- Inspect providers, model configs, request logs, and cost stats; optionally perform management writes
+- Authorized with an existing API key granted **MCP admin** capability (secrets always redacted)
+- See [docs/mcp.md](docs/mcp.md)
+
 ---
 
 ## Quick Start
@@ -97,6 +107,9 @@ The fastest way to get started with PostgreSQL:
 # Clone the repository
 git clone https://github.com/mylxsw/llm-gateway.git
 cd llm-gateway
+# Set required production credentials
+export ADMIN_USERNAME=admin
+export ADMIN_PASSWORD='change-me-now'
 # Start services
 docker compose -f docker-compose.prod.yml up -d
 ```
@@ -112,10 +125,15 @@ Run with SQLite for simple deployments:
 ```bash
 docker run -d \
   -p 8000:8000 \
+  -e ADMIN_USERNAME=admin \
+  -e ADMIN_PASSWORD='change-me-now' \
   -v $(pwd)/data:/data \
   --name llm-gateway \
   ghcr.io/mylxsw/llm-gateway:latest
 ```
+
+> [!WARNING]
+> If `ADMIN_USERNAME`/`ADMIN_PASSWORD` are missing and `ALLOW_UNAUTHENTICATED_ADMIN=true`, admin APIs are publicly accessible. For non-local deployments, always configure admin credentials.
 
 ### Manual Installation
 
@@ -228,6 +246,12 @@ response = client.responses.create(
 |--------|----------|-------------|
 | POST | `/v1/messages` | Messages API |
 
+#### Proxy Endpoints (Jev Compatible)
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/v1/systemone` | TypeSafe Jev evaluation API (pass-through, non-streaming) |
+
 #### Admin Endpoints
 
 | Resource | Endpoints |
@@ -252,21 +276,35 @@ See [docs/api.md](docs/api.md) for complete API documentation.
 | `DATABASE_TYPE` | sqlite | Database type: `sqlite` or `postgresql` |
 | `DATABASE_URL` | sqlite+aiosqlite:///./llm_gateway.db | Database connection string |
 | `RETRY_MAX_ATTEMPTS` | 3 | Max retry attempts for 500+ errors |
+| `REQUEST_MAX_DURATION_SECONDS` | 3600 | Total proxy request deadline in seconds, including routing, retries, and upstream stream reads |
 | `RETRY_DELAY_MS` | 1000 | Delay between retries (milliseconds) |
+| `PROVIDER_HEALTH_ENABLED` | true | Enable runtime provider health degradation |
+| `PROVIDER_HEALTH_WINDOW_SECONDS` | 600 | Provider health sliding-window duration |
+| `PROVIDER_HEALTH_MIN_SAMPLES` | 6 | Minimum logical provider calls before degradation |
+| `PROVIDER_HEALTH_FAILURE_RATE_THRESHOLD` | 0.5 | Failure rate that moves a provider behind healthy candidates |
 | `HTTP_TIMEOUT` | 1800 | Upstream request timeout (seconds) |
 | `API_KEY_PREFIX` | lgw- | Prefix for generated API keys |
 | `API_KEY_LENGTH` | 32 | Length of generated API keys |
 | `ENCRYPTION_KEY` | - | Base64-encoded 32-byte key used to encrypt stored sensitive fields (must stay stable across restarts) |
 | `ENABLE_VIEW_API_KEYS` | false | Whether full API keys can be viewed/copied again on the API Keys page |
 | `RATE_LIMIT_ENABLED` | false | Enable/disable built-in rate limiting middleware |
-| `ADMIN_USERNAME` | - | Admin login username (optional) |
-| `ADMIN_PASSWORD` | - | Admin login password (optional) |
+| `ADMIN_USERNAME` | - | Admin login username (required for production) |
+| `ADMIN_PASSWORD` | - | Admin login password (required for production) |
+| `ALLOW_UNAUTHENTICATED_ADMIN` | true | Allow bypassing admin auth when credentials are missing (set `false` for fail-closed behavior) |
 | `ADMIN_TOKEN_TTL_SECONDS` | 86400 | Admin session TTL (24 hours) |
 | `LOG_RETENTION_DAYS` | 7 | Log retention period |
-| `LOG_CLEANUP_HOUR` | 4 | Log cleanup time (UTC hour) |
+| `LOG_DETAIL_RETENTION_DAYS` | 7 | Retention period for heavy request/response detail payloads; must be less than or equal to `LOG_RETENTION_DAYS` |
+| `LOG_CLEANUP_INTERVAL_HOURS` | 24 | How often scheduled log cleanup runs |
 | `LLM_GATEWAY_PORT` | 8000 | Host port for Docker Compose |
 | `KV_STORE_TYPE` | database | KV store backend: `database` or `redis` |
 | `REDIS_URL` | - | Redis connection URL (when using Redis KV store) |
+
+### Log Retention Behavior
+
+- `LOG_RETENTION_DAYS` controls how long summary log rows are kept.
+- `LOG_DETAIL_RETENTION_DAYS` controls how long large request/response detail rows are kept.
+- Once detail rows expire, the log entry still appears in the admin log list and stats, but request bodies, headers, upstream payloads, and retry/playground debug data are no longer available for that log.
+- Scheduled cleanup runs every `LOG_CLEANUP_INTERVAL_HOURS`.
 
 Generate an encryption key:
 ```bash
@@ -303,6 +341,7 @@ Squirrel can proxy requests to any OpenAI or Anthropic compatible API:
 | OpenAI | OpenAI | Full support including GPT-4, GPT-3.5, embeddings, audio, images |
 | OpenAI | OpenAI Responses | Responses API via `/v1/responses` |
 | Anthropic | Anthropic | Claude models via Messages API |
+| TypeSafe | Jev | Jev models via `/v1/systemone`; pass-through only, no protocol conversion |
 | Azure OpenAI | OpenAI | Use Azure endpoint URL |
 | Local Models | OpenAI | Ollama, vLLM, LocalAI, etc. |
 | Other Providers | OpenAI/Anthropic | Any compatible API endpoint |

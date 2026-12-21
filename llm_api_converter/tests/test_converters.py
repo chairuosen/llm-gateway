@@ -174,6 +174,47 @@ class TestOpenAIChatToAnthropicMessages:
         # Anthropic uses input_schema instead of parameters
         assert "input_schema" in tool
 
+    def test_request_with_top_level_anyof_tool_schema(self):
+        """Top-level anyOf/oneOf/allOf must be stripped from input_schema.
+
+        Anthropic rejects ``input_schema`` with top-level combinators; the
+        encoder collapses them into a plain object schema while keeping the
+        branch properties.
+        """
+        request = {
+            "model": "gpt-4o",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "share_artifact",
+                        "parameters": {
+                            "type": "object",
+                            "anyOf": [
+                                {"required": ["path"]},
+                                {"required": ["content", "filename"]},
+                            ],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "content": {"type": "string"},
+                                "filename": {"type": "string"},
+                            },
+                            "required": [],
+                        },
+                    },
+                }
+            ],
+        }
+        result = openai_chat_to_anthropic_messages_request(request)
+        schema = result["tools"][0]["input_schema"]
+        assert "anyOf" not in schema
+        assert "oneOf" not in schema
+        assert "allOf" not in schema
+        assert schema["type"] == "object"
+        assert set(schema["properties"]) >= {"path", "content", "filename"}
+
     def test_multimodal_request(self):
         """Test multimodal (image) request conversion."""
         result = openai_chat_to_anthropic_messages_request(
@@ -384,6 +425,31 @@ class TestOpenAIResponsesToAnthropicMessages:
 
         assert result["system"] == "You are a helpful assistant."
 
+    @pytest.mark.parametrize(
+        "arguments",
+        [json.dumps('{}{"command":"brew install omp"}'), "{invalid", ["invalid"]],
+    )
+    def test_request_with_invalid_tool_arguments_uses_empty_input(self, arguments):
+        """Anthropic tool_use.input must be an object even for invalid history."""
+        result = openai_responses_to_anthropic_messages_request(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_invalid",
+                        "name": "run_shell_command",
+                        "arguments": arguments,
+                    }
+                ],
+                "max_output_tokens": 100,
+            }
+        )
+
+        tool_use = result["messages"][0]["content"][0]
+        assert tool_use["type"] == "tool_use"
+        assert tool_use["input"] == {}
+
     def test_simple_response(self):
         """Test simple response conversion."""
         result = openai_responses_to_anthropic_messages_response(
@@ -431,6 +497,39 @@ class TestAnthropicMessagesToOpenAIChat:
         # parameters instead of input_schema
         assert "parameters" in tool["function"]
 
+    def test_request_omits_null_required_from_tool_schema(self):
+        """OpenAI-compatible APIs require ``required`` to be an array."""
+        request = {
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "get_artifacts_for_pull_request_description",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "options": {
+                                "type": "object",
+                                "properties": {"format": {"type": "string"}},
+                                "required": None,
+                            }
+                        },
+                        "required": None,
+                        "examples": [{"required": None}],
+                    },
+                }
+            ],
+        }
+
+        result = anthropic_messages_to_openai_chat_request(request)
+        schema = result["tools"][0]["function"]["parameters"]
+
+        assert "required" not in schema
+        assert "required" not in schema["properties"]["options"]
+        assert schema["examples"] == [{"required": None}]
+        assert request["tools"][0]["input_schema"]["required"] is None
+
     def test_multimodal_request(self):
         """Test multimodal (image) request conversion."""
         result = anthropic_messages_to_openai_chat_request(ANTHROPIC_MULTIMODAL_REQUEST)
@@ -477,6 +576,30 @@ class TestAnthropicMessagesToOpenAIResponses:
         assert result["max_output_tokens"] == 100
         # Simple single-message input may be simplified to a string
         assert "input" in result
+
+    def test_request_omits_null_required_from_tool_schema(self):
+        """Responses tool schemas receive the same null normalization."""
+        request = {
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "get_artifacts_for_pull_request_description",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {},
+                        "required": None,
+                    },
+                }
+            ],
+        }
+
+        result = anthropic_messages_to_openai_responses_request(request)
+        schema = result["tools"][0]["parameters"]
+
+        assert "required" not in schema
+        assert request["tools"][0]["input_schema"]["required"] is None
 
     def test_multimodal_request_uses_correct_types(self):
         """Test that multimodal user messages use input_text and input_image types."""
@@ -814,6 +937,38 @@ class TestEdgeCases:
 
         tool_uses = [c for c in result["content"] if c["type"] == "tool_use"]
         assert len(tool_uses) == 2
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [json.dumps('{}{"command":"brew install omp"}'), "{invalid", ["invalid"]],
+    )
+    def test_openai_chat_invalid_tool_arguments_uses_empty_input(self, arguments):
+        """A JSON string value must not leak into Anthropic tool_use.input."""
+        request = {
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_invalid",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": arguments,
+                            },
+                        }
+                    ],
+                }
+            ],
+            "max_tokens": 100,
+        }
+
+        result = openai_chat_to_anthropic_messages_request(request)
+
+        tool_use = result["messages"][0]["content"][0]
+        assert tool_use["type"] == "tool_use"
+        assert tool_use["input"] == {}
 
     def test_base64_image_conversion(self):
         """Test conversion of base64 encoded images."""

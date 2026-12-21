@@ -7,9 +7,9 @@
 
 import React, { useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { LoadingSpinner } from "@/components/common";
+import { LoadingSpinner, TokenCount } from "@/components/common";
 import { LogCostStatsResponse } from "@/types";
-import { formatNumber, formatUsd } from "@/lib/utils";
+import { formatNumber, formatTokenCount, formatUsd, tokenCountTooltip } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Maximize2, RefreshCw } from "lucide-react";
 import { useTranslations } from "next-intl";
@@ -34,12 +34,14 @@ interface CostStatsProps {
   refreshing?: boolean;
   headerActions?: React.ReactNode;
   headerExtras?: React.ReactNode;
+  afterContent?: React.ReactNode;
   modelStatsControls?: React.ReactNode;
   rangeLabel?: string;
   rangeDays?: number;
   rangeStart?: string;
   rangeEnd?: string;
-  bucket?: "hour" | "day";
+  bucket?: BucketUnit;
+  bucketMinutes?: number;
   maxBars?: number;
   withoutCard?: boolean;
   hideTitle?: boolean;
@@ -52,15 +54,16 @@ type Segment = {
   formatValue: (v: number) => string;
 };
 
+type BucketUnit = "minute" | "hour" | "day";
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 
-function formatCompactNumber(value: number) {
-  if (!Number.isFinite(value)) return "0";
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`;
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
-  return String(Math.round(value));
+function bucketUnitMs(unit: BucketUnit, bucketMinutes?: number) {
+  if (unit === "day") return DAY_MS;
+  if (unit === "hour") return HOUR_MS;
+  return Math.max(1, bucketMinutes ?? 1) * MINUTE_MS;
 }
 
 function parseBucketToLocalDate(bucket: string) {
@@ -83,6 +86,17 @@ function parseBucketToLocalDate(bucket: string) {
     return new Date(year, month - 1, day, hour, 0, 0, 0);
   }
 
+  const matchMinute = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  if (matchMinute) {
+    const year = Number(matchMinute[1]);
+    const month = Number(matchMinute[2]);
+    const day = Number(matchMinute[3]);
+    const hour = Number(matchMinute[4]);
+    const minute = Number(matchMinute[5]);
+    const second = Number(matchMinute[6] ?? 0);
+    return new Date(year, month - 1, day, hour, minute, second, 0);
+  }
+
   const matchDay = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
   if (matchDay) {
     const year = Number(matchDay[1]);
@@ -94,44 +108,46 @@ function parseBucketToLocalDate(bucket: string) {
   return null;
 }
 
-function formatBucketLabel(date: Date, unit: "hour" | "day") {
+function formatBucketLabel(date: Date, unit: BucketUnit) {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
   const d = String(date.getDate()).padStart(2, "0");
   if (unit === "day") return `${y}-${m}-${d}`;
   const hh = String(date.getHours()).padStart(2, "0");
-  return `${y}-${m}-${d} ${hh}:00`;
+  if (unit === "hour") return `${y}-${m}-${d} ${hh}:00`;
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
 function formatBucketRangeLabel(
   start: Date,
   end: Date,
-  unit: "hour" | "day",
+  unit: BucketUnit,
   step: number,
 ) {
-  if (unit === "day" && step === 1) return formatBucketLabel(start, "day");
-  if (unit === "hour" && step === 1) return formatBucketLabel(start, "hour");
+  if (step === 1) return formatBucketLabel(start, unit);
   const endInclusive = new Date(end.getTime() - 1);
   return `${formatBucketLabel(start, unit)} ~ ${formatBucketLabel(endInclusive, unit)}`;
 }
 
-function floorToUnit(date: Date, unit: "hour" | "day") {
+function floorToUnit(date: Date, unit: BucketUnit) {
   const d = new Date(date);
   if (unit === "day") d.setHours(0, 0, 0, 0);
-  else d.setMinutes(0, 0, 0);
+  else if (unit === "hour") d.setMinutes(0, 0, 0);
+  else d.setSeconds(0, 0);
   return d;
 }
 
-function ceilToUnitExclusive(date: Date, unit: "hour" | "day") {
+function ceilToUnitExclusive(date: Date, unit: BucketUnit) {
   const floored = floorToUnit(date, unit);
   if (floored.getTime() === date.getTime()) return floored;
   const bumped = new Date(floored);
-  bumped.setTime(bumped.getTime() + (unit === "day" ? DAY_MS : HOUR_MS));
+  bumped.setTime(bumped.getTime() + bucketUnitMs(unit));
   return bumped;
 }
 
-function computeStep(rangeMs: number, unit: "hour" | "day", maxBars: number) {
-  const unitMs = unit === "day" ? DAY_MS : HOUR_MS;
+function computeStep(rangeMs: number, unit: BucketUnit, maxBars: number, bucketMinutes?: number) {
+  const unitMs = bucketUnitMs(unit, bucketMinutes);
   const raw = rangeMs / Math.max(1, maxBars) / unitMs;
   return Math.max(1, Math.ceil(raw));
 }
@@ -180,7 +196,7 @@ function TrendBars({
   segments: Segment[];
   maxTotal: number;
   height: number;
-  bucketUnit: "hour" | "day";
+  bucketUnit: BucketUnit;
   noDataLabel: string;
   showDetailsLabel: (title: string, bucket: string) => string;
 }) {
@@ -293,8 +309,10 @@ function TrendCard({
   segments,
   avgLabel,
   avgValue,
+  avgTooltip,
   totalLabel,
   totalValue,
+  totalTooltip,
   bucketUnit,
   noDataLabel,
   showDetailsLabel,
@@ -305,9 +323,11 @@ function TrendCard({
   segments: Segment[];
   avgLabel: string;
   avgValue: string;
+  avgTooltip?: string;
   totalLabel: string;
   totalValue: string;
-  bucketUnit: "hour" | "day";
+  totalTooltip?: string;
+  bucketUnit: BucketUnit;
   noDataLabel: string;
   showDetailsLabel: (title: string, bucket: string) => string;
   maximizeLabel: (title: string) => string;
@@ -349,18 +369,40 @@ function TrendCard({
           showDetailsLabel={showDetailsLabel}
         />
 
-        <div className="mt-1 flex items-end justify-between gap-6">
-          <div className="min-w-0">
-            <div className="text-xs text-muted-foreground">{avgLabel}</div>
-            <div className="mt-1 font-mono text-sm font-medium">{avgValue}</div>
-          </div>
-          <div className="min-w-0 text-right">
-            <div className="text-xs text-muted-foreground">{totalLabel}</div>
-            <div className="mt-1 font-mono text-sm font-medium">
-              {totalValue}
+        <TooltipProvider>
+          <div className="mt-1 flex items-end justify-between gap-6">
+            <div className="min-w-0">
+              <div className="text-xs text-muted-foreground">{avgLabel}</div>
+              <div className="mt-1 font-mono text-sm font-medium">
+                {avgTooltip ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span>{avgValue}</span>
+                    </TooltipTrigger>
+                    <TooltipContent>{avgTooltip}</TooltipContent>
+                  </Tooltip>
+                ) : (
+                  avgValue
+                )}
+              </div>
+            </div>
+            <div className="min-w-0 text-right">
+              <div className="text-xs text-muted-foreground">{totalLabel}</div>
+              <div className="mt-1 font-mono text-sm font-medium">
+                {totalTooltip ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span>{totalValue}</span>
+                    </TooltipTrigger>
+                    <TooltipContent>{totalTooltip}</TooltipContent>
+                  </Tooltip>
+                ) : (
+                  totalValue
+                )}
+              </div>
             </div>
           </div>
-        </div>
+        </TooltipProvider>
       </div>
 
       <DialogContent className="max-w-5xl p-0">
@@ -407,11 +449,13 @@ export function CostStats({
   refreshing,
   headerActions,
   headerExtras,
+  afterContent,
   rangeLabel,
   rangeDays = 1,
   rangeStart,
   rangeEnd,
   bucket = "day",
+  bucketMinutes,
   maxBars = 30,
   modelStatsControls,
   withoutCard = false,
@@ -444,8 +488,8 @@ export function CostStats({
     );
     if (alignedRangeMs <= 0) return stats.trend;
 
-    const step = computeStep(alignedRangeMs, bucket, maxBars);
-    const unitMs = bucket === "day" ? DAY_MS : HOUR_MS;
+    const step = computeStep(alignedRangeMs, bucket, maxBars, bucketMinutes);
+    const unitMs = bucketUnitMs(bucket, bucketMinutes);
     const bucketMs = step * unitMs;
     const bars = Math.max(1, Math.ceil(alignedRangeMs / bucketMs));
 
@@ -494,7 +538,7 @@ export function CostStats({
     }
 
     return emptyPoints;
-  }, [stats, rangeStart, rangeEnd, bucket, maxBars]);
+  }, [stats, rangeStart, rangeEnd, bucket, bucketMinutes, maxBars]);
 
   const avgTrendLabel = useMemo(() => {
     if (!rangeStart || !rangeEnd) {
@@ -510,17 +554,23 @@ export function CostStats({
       0,
       alignedEnd.getTime() - alignedStart.getTime(),
     );
-    const step = computeStep(alignedRangeMs, bucket, maxBars);
-    const unitLabel =
-      bucket === "day"
-        ? step === 1
-          ? t("costStats.day")
-          : t("costStats.dayShort", { count: step })
-        : step === 1
-          ? t("costStats.hour")
-          : t("costStats.hourShort", { count: step });
+    const step = computeStep(alignedRangeMs, bucket, maxBars, bucketMinutes);
+    let unitLabel: string;
+    if (bucket === "day") {
+      unitLabel =
+        step === 1 ? t("costStats.day") : t("costStats.dayShort", { count: step });
+    } else if (bucket === "hour") {
+      unitLabel =
+        step === 1 ? t("costStats.hour") : t("costStats.hourShort", { count: step });
+    } else {
+      const minutes = step * Math.max(1, bucketMinutes ?? 1);
+      unitLabel =
+        minutes === 1
+          ? t("costStats.minute")
+          : t("costStats.minuteShort", { count: minutes });
+    }
     return t("costStats.avgLabel", { unit: unitLabel });
-  }, [bucket, maxBars, rangeEnd, rangeStart, t]);
+  }, [bucket, bucketMinutes, maxBars, rangeEnd, rangeStart, t]);
 
   const spendSegments = useMemo<Segment[]>(
     () => [
@@ -546,13 +596,13 @@ export function CostStats({
         label: t("costStats.input"),
         colorClassName: "bg-indigo-500/80",
         getValue: (p) => p.input_tokens,
-        formatValue: (v) => formatCompactNumber(v),
+        formatValue: (v) => formatTokenCount(v),
       },
       {
         label: t("costStats.output"),
         colorClassName: "bg-cyan-400/80",
         getValue: (p) => p.output_tokens,
-        formatValue: (v) => formatCompactNumber(v),
+        formatValue: (v) => formatTokenCount(v),
       },
     ],
     [t],
@@ -652,21 +702,23 @@ export function CostStats({
                 points={computedTrend}
                 segments={tokenSegments}
                 avgLabel={avgTrendLabel}
-                avgValue={
-                  computedTrend.length > 0
-                    ? formatCompactNumber(
-                        (stats.summary.input_tokens +
-                          stats.summary.output_tokens) /
-                          computedTrend.length,
-                      )
-                    : formatCompactNumber(
-                        (stats.summary.input_tokens +
-                          stats.summary.output_tokens) /
-                          safeRangeDays,
-                      )
-                }
+                avgValue={formatTokenCount(
+                  (stats.summary.input_tokens + stats.summary.output_tokens) /
+                    (computedTrend.length > 0
+                      ? computedTrend.length
+                      : safeRangeDays),
+                )}
+                avgTooltip={tokenCountTooltip(
+                  (stats.summary.input_tokens + stats.summary.output_tokens) /
+                    (computedTrend.length > 0
+                      ? computedTrend.length
+                      : safeRangeDays),
+                )}
                 totalLabel={rangeLabelText}
-                totalValue={formatCompactNumber(
+                totalValue={formatTokenCount(
+                  stats.summary.input_tokens + stats.summary.output_tokens,
+                )}
+                totalTooltip={tokenCountTooltip(
                   stats.summary.input_tokens + stats.summary.output_tokens,
                 )}
                 bucketUnit={bucket}
@@ -728,13 +780,13 @@ export function CostStats({
               <div className="rounded-md border bg-muted/30 p-3">
                 <div className="text-muted-foreground">{t("costStats.inTokens")}</div>
                 <div className="mt-1 font-mono font-medium">
-                  {formatNumber(stats.summary.input_tokens)}
+                  <TokenCount value={stats.summary.input_tokens} />
                 </div>
               </div>
               <div className="rounded-md border bg-muted/30 p-3">
                 <div className="text-muted-foreground">{t("costStats.outTokens")}</div>
                 <div className="mt-1 font-mono font-medium">
-                  {formatNumber(stats.summary.output_tokens)}
+                  <TokenCount value={stats.summary.output_tokens} />
                 </div>
               </div>
             </div>
@@ -839,7 +891,7 @@ export function CostStats({
                               </span>
                             </span>
                             <span className="shrink-0 font-mono text-xs">
-                              {formatCompactNumber(totalTokens)}
+                              <TokenCount value={totalTokens} />
                             </span>
                           </div>
                           <div className="h-2 w-full rounded bg-muted">
@@ -855,6 +907,8 @@ export function CostStats({
                 </div>
               </div>
             </div>
+
+            {afterContent}
           </>
         )}
       </CardContent>

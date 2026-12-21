@@ -2,12 +2,17 @@ import json
 
 import pytest
 
+from app.common.protocol import (
+    sanitize_anthropic_tool_schema,
+    sanitize_anthropic_tools,
+    sanitize_gemini_request_body,
+)
 from app.common.protocol_conversion import (
     convert_request_for_supplier,
     convert_response_for_user,
     convert_stream_for_user,
 )
-from app.common.stream_usage import SSEDecoder
+from app.common.stream_usage import SSEDecoder, StreamUsageAccumulator
 
 
 @pytest.mark.asyncio
@@ -122,6 +127,312 @@ def test_convert_request_openai_to_openai_responses_chat():
     assert out_body["max_output_tokens"] == 12
 
 
+def test_convert_request_openai_to_anthropic_maps_reasoning_effort():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "xhigh"},
+            "max_tokens": 4096,
+        },
+        target_model="claude-3-5-sonnet",
+    )
+
+    assert path == "/v1/messages"
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "enabled", "budget_tokens": 3072}
+    assert out_body["output_config"] == {"effort": "max"}
+
+
+def test_convert_request_openai_to_anthropic_maps_reasoning_none_to_disabled():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "none"},
+            "max_tokens": 16,
+        },
+        target_model="claude-3-5-sonnet",
+    )
+
+    assert path == "/v1/messages"
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "disabled"}
+    assert "output_config" not in out_body
+
+
+def test_convert_request_openai_to_deepseek_maps_reasoning_none_to_thinking_disabled():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="deepseek",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "none"},
+        },
+        target_model="deepseek-chat",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert out_body["model"] == "deepseek-chat"
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "disabled"}
+
+
+def test_convert_request_openai_to_deepseek_maps_reasoning_effort_to_thinking_enabled():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="deepseek",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+        },
+        target_model="deepseek-reasoner",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "enabled"}
+    assert "output_config" not in out_body
+
+
+def test_convert_request_openai_to_deepseek_preserves_explicit_thinking_type():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="deepseek",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+            "thinking": {"type": "disabled"},
+        },
+        target_model="deepseek-chat",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.parametrize(
+    ("protocol", "base_url", "choice", "settings", "web_tool", "expected"),
+    [
+        ("deepseek", None, "required", {}, False, "disabled"),
+        ("deepseek", None, "auto", {}, False, None),
+        ("deepseek", None, "required", {}, True, None),
+        ("deepseek", None, "named", {"thinking": {"type": "enabled"}}, False, "enabled"),
+        ("deepseek", None, "required", {"reasoning_effort": "high"}, False, "enabled"),
+        ("deepseek", None, "required", {"reasoning": {"effort": "none"}}, False, "disabled"),
+        ("deepseek", None, "required", {"reasoning_effort": "max"}, False, None),
+        ("openai", "https://api.deepseek.com/v1", "named", {}, False, "disabled"),
+        ("openai", "https://deepseek.example.com/v1", "named", {}, False, None),
+        ("moonshot", None, "named", {}, False, None),
+    ],
+)
+def test_forced_tool_defaults_to_non_thinking_only_for_deepseek_chat(
+    protocol, base_url, choice, settings, web_tool, expected
+):
+    tool_choice = (
+        {"type": "function", "function": {"name": "answer_or_edit_selection"}}
+        if choice == "named"
+        else choice
+    )
+    tools = [{"type": "function", "function": {"name": "answer_or_edit_selection"}}]
+    if web_tool:
+        tools.append({"type": "deepseek_web_search"})
+    body = {
+        "model": "selection",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": tools,
+        "tool_choice": tool_choice,
+        **settings,
+    }
+    _, converted = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol=protocol,
+        supplier_base_url=base_url,
+        path="/v1/chat/completions",
+        body=body,
+        target_model="deepseek-flash",
+    )
+
+    assert converted["tool_choice"] == tool_choice
+    assert converted["tools"] == tools
+    assert converted.get("thinking") == ({"type": expected} if expected else None)
+    assert body.get("thinking") == settings.get("thinking")
+
+
+def test_convert_request_openai_to_moonshot_uses_deepseek_thinking_handling():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="moonshot",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+        },
+        target_model="kimi-k2",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert out_body["model"] == "kimi-k2"
+    assert "reasoning" not in out_body
+    assert "output_config" not in out_body
+    assert out_body["thinking"] == {"type": "enabled"}
+
+
+def test_convert_request_openai_to_zhipu_uses_deepseek_thinking_handling():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="zhipu",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+        },
+        target_model="glm-4.5",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert out_body["model"] == "glm-4.5"
+    assert "reasoning" not in out_body
+    assert "output_config" not in out_body
+    assert out_body["thinking"] == {"type": "enabled"}
+
+
+def test_convert_request_openai_to_aliyun_maps_reasoning_effort_to_enable_thinking():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="aliyun",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+        },
+        target_model="qwen3-max",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert out_body["model"] == "qwen3-max"
+    assert "reasoning" not in out_body
+    assert "thinking" not in out_body
+    assert "output_config" not in out_body
+    assert out_body["enable_thinking"] is True
+
+
+def test_convert_request_openai_to_aliyun_maps_reasoning_none_to_disable_thinking():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="aliyun",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "none"},
+        },
+        target_model="qwen3-max",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "reasoning" not in out_body
+    assert out_body["enable_thinking"] is False
+
+
+def test_convert_request_openai_to_aliyun_preserves_explicit_enable_thinking():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="aliyun",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+            "enable_thinking": False,
+        },
+        target_model="qwen3-max",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "reasoning" not in out_body
+    assert out_body["enable_thinking"] is False
+
+
+def test_convert_request_openai_to_ark_uses_deepseek_thinking_handling():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="ark",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "none"},
+        },
+        target_model="doubao-seed-1-6",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert out_body["model"] == "doubao-seed-1-6"
+    assert "reasoning" not in out_body
+    assert "output_config" not in out_body
+    assert out_body["thinking"] == {"type": "disabled"}
+
+
+def test_convert_request_openai_completion_to_anthropic_maps_reasoning_effort():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/completions",
+        body={
+            "model": "any",
+            "prompt": "Hi",
+            "reasoning": {"effort": "high"},
+            "max_tokens": 32000,
+        },
+        target_model="claude-3-5-sonnet",
+    )
+
+    assert path == "/v1/messages"
+    assert out_body["messages"][0]["content"] in (
+        "Hi",
+        [{"type": "text", "text": "Hi"}],
+    )
+    assert "reasoning" not in out_body
+    assert out_body["thinking"] == {"type": "enabled", "budget_tokens": 16384}
+    assert out_body["output_config"] == {"effort": "high"}
+
+
+def test_convert_request_openai_completion_to_responses_preserves_reasoning_effort():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="openai_responses",
+        path="/v1/completions",
+        body={
+            "model": "any",
+            "prompt": "Hi",
+            "reasoning": {"effort": "minimal"},
+            "max_tokens": 16,
+        },
+        target_model="gpt-5-mini",
+    )
+
+    assert path == "/v1/responses"
+    assert out_body["input"] == "Hi"
+    assert out_body["reasoning"] == {"effort": "minimal"}
+
+
 @pytest.mark.asyncio
 async def test_convert_request_openai_to_anthropic_preserves_tools():
     path, out_body = convert_request_for_supplier(
@@ -212,6 +523,40 @@ async def test_convert_request_openai_to_anthropic_preserves_tool_calls_and_user
     assert tool_use_blocks[0].get("id") == "call_1"
 
 
+def test_convert_request_openai_to_anthropic_sanitizes_non_object_tool_input():
+    """Malformed tool history must still produce Anthropic-compatible input."""
+    _, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "tool_invalid",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": json.dumps(
+                                    '{}{"command":"brew install can1357/tap/omp"}'
+                                ),
+                            },
+                        }
+                    ],
+                }
+            ],
+        },
+        target_model="MiniMax-M3",
+    )
+
+    tool_use = out_body["messages"][0]["content"][0]
+    assert tool_use["type"] == "tool_use"
+    assert tool_use["input"] == {}
+
+
 @pytest.mark.asyncio
 async def test_convert_request_anthropic_to_openai_preserves_tools():
     path, out_body = convert_request_for_supplier(
@@ -230,6 +575,7 @@ async def test_convert_request_anthropic_to_openai_preserves_tools():
                     "input_schema": {
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
+                        "required": None,
                     },
                 }
             ],
@@ -243,6 +589,7 @@ async def test_convert_request_anthropic_to_openai_preserves_tools():
     assert isinstance(out_body.get("tools"), list)
     assert out_body["tools"][0]["type"] == "function"
     assert out_body["tools"][0]["function"]["name"] == "get_weather"
+    assert "required" not in out_body["tools"][0]["function"]["parameters"]
     assert out_body.get("tool_choice") == {
         "type": "function",
         "function": {"name": "get_weather"},
@@ -317,7 +664,12 @@ def test_convert_response_openai_to_anthropic():
                     "finish_reason": "stop",
                 }
             ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            "usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 2,
+                "total_tokens": 7,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
         },
     )
 
@@ -325,6 +677,8 @@ def test_convert_response_openai_to_anthropic():
     assert converted["role"] == "assistant"
     assert isinstance(converted["content"], list)
     assert converted["content"][0]["type"] == "text"
+    assert converted["usage"]["input_tokens"] == 1
+    assert converted["usage"]["cache_read_input_tokens"] == 4
 
 
 def test_convert_response_anthropic_to_openai():
@@ -340,14 +694,21 @@ def test_convert_response_anthropic_to_openai():
             "content": [{"type": "text", "text": "Hello"}],
             "stop_reason": "end_turn",
             "stop_sequence": None,
-            "usage": {"input_tokens": 1, "output_tokens": 2},
+            "usage": {
+                "input_tokens": 1,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 4,
+                "output_tokens": 2,
+            },
         },
     )
 
     assert converted["object"] == "chat.completion"
     assert converted["choices"][0]["message"]["content"] == "Hello"
-    assert converted["usage"]["prompt_tokens"] == 1
+    assert converted["usage"]["prompt_tokens"] == 8
     assert converted["usage"]["completion_tokens"] == 2
+    assert converted["usage"]["total_tokens"] == 10
+    assert converted["usage"]["prompt_tokens_details"] == {"cached_tokens": 4}
 
 
 def test_convert_request_openai_responses_to_anthropic_with_max_output_tokens():
@@ -385,9 +746,61 @@ def test_convert_request_openai_responses_to_anthropic_without_max_output_tokens
 
     assert path == "/v1/messages"
     assert out_body["model"] == "claude-3-5-sonnet"
-    # Default max_tokens should be 4096
-    assert out_body["max_tokens"] == 4096
+    # Global default max_tokens should be 16384
+    assert out_body["max_tokens"] == 16384
     assert isinstance(out_body.get("messages"), list)
+
+
+def test_convert_request_openai_responses_to_anthropic_uses_provider_default_max_tokens():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai_responses",
+        supplier_protocol="anthropic",
+        path="/v1/responses",
+        body={
+            "model": "any",
+            "input": "Hello, how are you?",
+        },
+        target_model="claude-3-5-sonnet",
+        options={"default_parameters": {"max_tokens": 16384}},
+    )
+
+    assert path == "/v1/messages"
+    assert out_body["max_tokens"] == 16384
+
+
+def test_convert_request_openai_to_anthropic_uses_provider_default_max_tokens():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hello"}],
+        },
+        target_model="claude-3-5-sonnet",
+        options={"default_parameters": {"max_tokens": 16384}},
+    )
+
+    assert path == "/v1/messages"
+    assert out_body["max_tokens"] == 16384
+
+
+def test_convert_request_openai_to_anthropic_explicit_max_tokens_wins_over_default():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="anthropic",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 2048,
+        },
+        target_model="claude-3-5-sonnet",
+        options={"default_parameters": {"max_tokens": 16384}},
+    )
+
+    assert path == "/v1/messages"
+    assert out_body["max_tokens"] == 2048
 
 
 def test_convert_request_openai_responses_to_openai_accepts_string_tool_choice():
@@ -466,7 +879,7 @@ def test_convert_request_anthropic_to_anthropic_injects_default_max_tokens():
 
     assert path == "/v1/messages"
     assert out_body["model"] == "claude-3-5-sonnet"
-    assert out_body["max_tokens"] == 4096
+    assert out_body["max_tokens"] == 16384
 
 
 def test_convert_request_anthropic_to_anthropic_uses_provider_default_max_tokens():
@@ -507,9 +920,125 @@ def test_convert_request_anthropic_to_anthropic_maps_max_completion_tokens():
     assert out_body["max_tokens"] == 33
 
 
+def test_convert_request_anthropic_to_openai_maps_thinking_effort():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="anthropic",
+        supplier_protocol="openai",
+        path="/v1/messages",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"},
+            "max_tokens": 16,
+        },
+        target_model="gpt-5-mini",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "thinking" not in out_body
+    assert "output_config" not in out_body
+    assert "reasoning" not in out_body
+    assert out_body["reasoning_effort"] == "xhigh"
+
+
+def test_convert_request_anthropic_to_openai_maps_disabled_thinking_to_none():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="anthropic",
+        supplier_protocol="openai",
+        path="/v1/messages",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "max_tokens": 16,
+        },
+        target_model="gpt-5-mini",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "thinking" not in out_body
+    assert "output_config" not in out_body
+    assert out_body["reasoning_effort"] == "none"
+
+
+def test_convert_request_identity_openai_normalizes_anthropic_reasoning_fields():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="openai",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "enabled"},
+            "output_config": {"effort": "low"},
+        },
+        target_model="gpt-5-mini",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "thinking" not in out_body
+    assert "output_config" not in out_body
+    assert "reasoning" not in out_body
+    assert out_body["reasoning_effort"] == "low"
+
+
+def test_convert_request_identity_openai_maps_thinking_effort_to_reasoning_effort():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="openai",
+        path="/v1/chat/completions",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "medium"},
+        },
+        target_model="gpt-5-mini",
+    )
+
+    assert path == "/v1/chat/completions"
+    assert "thinking" not in out_body
+    assert out_body["reasoning_effort"] == "medium"
+
+
+def test_convert_request_identity_anthropic_normalizes_openai_reasoning_fields():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="anthropic",
+        supplier_protocol="anthropic",
+        path="/v1/messages",
+        body={
+            "model": "any",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning": {"effort": "high"},
+        },
+        target_model="claude-3-5-sonnet",
+    )
+
+    assert path == "/v1/messages"
+    assert "reasoning" not in out_body
+    # Identity requests default max_tokens to 16384 -> budget capped at 75%.
+    assert out_body["thinking"] == {"type": "enabled", "budget_tokens": 12288}
+    assert out_body["output_config"] == {"effort": "high"}
+
+
 async def _agen(chunks):
     for c in chunks:
         yield c
+
+
+async def _converted_stream_events(events, *, source, target):
+    upstream = _agen([f"data: {json.dumps(event)}\n\n".encode() for event in events])
+    decoder = SSEDecoder()
+    payloads = []
+    async for chunk in convert_stream_for_user(
+        request_protocol=target,
+        supplier_protocol=source,
+        upstream=upstream,
+        model="test",
+    ):
+        payloads.extend(decoder.feed(chunk))
+    return [p if p == "[DONE]" else json.loads(p) for p in payloads]
 
 
 @pytest.mark.asyncio
@@ -605,6 +1134,183 @@ async def test_convert_stream_anthropic_to_openai():
         next(p for p in content_payloads if '"chat.completion.chunk"' in p)
     )
     assert chunk_obj["choices"][0]["delta"]["content"] == "Hi"
+
+
+@pytest.mark.parametrize(
+    ("initial_input", "fragments", "expected_chunks"),
+    [
+        ({}, ['{"command": "pwd"}'], ["", '{"command": "pwd"}']),
+        ({}, ['{"a":', " 1}"], ["", '{"a":', " 1}"]),
+        ({}, ["{}"], ["", "{}"]),
+        ({}, [], ["", "{}"]),
+        ({}, [""], ["", "{}"]),
+        ("", [], ["", "{}"]),
+        ("{}", ['{"a": 1}'], ["", '{"a": 1}']),
+        ("{}", [], ["", "{}"]),
+        ("  ", [], ["", "{}"]),
+        (None, [], ["", "{}"]),
+        ({"x": 1}, [], ['{"x": 1}']),
+        ('{"x": 1}', [], ['{"x": 1}']),
+    ],
+    ids=[
+        "single-delta",
+        "split-deltas",
+        "empty-object-delta",
+        "no-deltas",
+        "empty-delta",
+        "empty-string-input",
+        "string-object-placeholder-with-delta",
+        "string-object-placeholder-without-delta",
+        "whitespace-input",
+        "null-input",
+        "initial-object",
+        "initial-string",
+    ],
+)
+async def test_anthropic_stream_tool_arguments(initial_input, fragments, expected_chunks):
+    events = [
+        {"type": "message_start", "message": {"id": "msg_1"}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "Checking."},
+        },
+        {"type": "content_block_stop", "index": 0},
+    ]
+    for index, tool_input, deltas in [(1, initial_input, fragments), (2, {}, [])]:
+        events.append(
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": f"toolu_{index}",
+                    "name": f"tool_{index}",
+                    "input": tool_input,
+                },
+            }
+        )
+        for fragment in deltas:
+            events.append(
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": fragment},
+                }
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    events.extend(
+        [
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+    )
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    choices = [chunk["choices"][0] for chunk in chunks if chunk != "[DONE]"]
+    assert choices[0]["delta"] == {"role": "assistant", "content": "Checking."}
+    assert choices[-1]["finish_reason"] == "tool_calls"
+    tool_deltas = [
+        call for choice in choices for call in choice["delta"].get("tool_calls", [])
+    ]
+    assert [call["index"] for call in tool_deltas] == [0] * len(expected_chunks) + [1, 1]
+    for index, expected in enumerate([expected_chunks, ["", "{}"]]):
+        start, *argument_deltas = [call for call in tool_deltas if call["index"] == index]
+        assert start == {
+            "index": index,
+            "id": f"toolu_{index + 1}",
+            "type": "function",
+            "function": {"name": f"tool_{index + 1}", "arguments": expected[0]},
+        }
+        assert argument_deltas == [
+            {"index": index, "function": {"arguments": fragment}}
+            for fragment in expected[1:]
+        ]
+        arguments = "".join(
+            call["function"]["arguments"] for call in [start, *argument_deltas]
+        )
+        assert arguments == "".join(expected)
+        assert isinstance(json.loads(arguments), dict)
+
+
+@pytest.mark.parametrize("ending", ["message_delta", "message_stop", "eof"])
+async def test_anthropic_stream_flushes_unclosed_tools(ending):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "tool_use",
+                "id": f"toolu_{index}",
+                "name": f"tool_{index}",
+                "input": tool_input,
+            },
+        }
+        for index, tool_input in [(3, {}), (2, {"x": 1}), (1, {})]
+    ]
+    if ending == "message_delta":
+        events.append({"type": ending, "delta": {"stop_reason": "tool_use"}})
+    if ending != "eof":
+        events.append({"type": "message_stop"})
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    assert chunks[-1] == "[DONE]"
+    choices = [chunk["choices"][0] for chunk in chunks[:-1]]
+    assert [
+        (call["index"], call["function"]["arguments"])
+        for choice in choices
+        for call in choice["delta"].get("tool_calls", [])
+    ] == [(0, ""), (1, '{"x": 1}'), (2, ""), (0, "{}"), (2, "{}")]
+    assert [choice["finish_reason"] for choice in choices] == (
+        [None] * 5 + (["tool_calls"] if ending == "message_delta" else [])
+    )
+
+
+@pytest.mark.parametrize("index_fields", [{}, {"index": False}], ids=["missing", "bool"])
+@pytest.mark.parametrize("fragment", ['{"a": 1}', None], ids=["with-delta", "no-delta"])
+async def test_anthropic_stream_routes_unindexed_events_to_the_only_tool(
+    index_fields, fragment
+):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "lookup",
+                "input": {},
+            },
+        },
+    ]
+    if fragment is not None:
+        events.append(
+            {
+                "type": "content_block_delta",
+                "delta": {"type": "input_json_delta", "partial_json": fragment},
+                **index_fields,
+            }
+        )
+    events.extend(
+        [
+            {"type": "content_block_stop", **index_fields},
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "Checking."},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    start, arguments, text, done = chunks
+    assert start["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == ""
+    assert arguments["choices"][0]["delta"]["tool_calls"] == [
+        {"index": 0, "function": {"arguments": fragment or "{}"}}
+    ]
+    assert text["choices"][0]["delta"] == {"content": "Checking."}
+    assert done == "[DONE]"
 
 
 @pytest.mark.asyncio
@@ -1104,6 +1810,181 @@ def test_convert_request_openai_to_gemini_omits_empty_tool_parameters():
     assert "parameters" not in decl
 
 
+def test_convert_request_openai_to_gemini_strips_unsupported_tool_schema_keywords():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="gemini",
+        path="/v1/chat/completions",
+        body={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "Check tool schemas"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "parameters": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "type": "object",
+                            "required": ["command"],
+                            "properties": {
+                                "command": {"type": "string"},
+                                "env": {
+                                    "type": "object",
+                                    "propertyNames": {"type": "string"},
+                                    "patternProperties": {
+                                        "^(.*)$": {"type": "string"}
+                                    },
+                                },
+                                "timeout": {
+                                    "type": "integer",
+                                    "exclusiveMinimum": 0,
+                                },
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "fields": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {},
+                                        "additionalProperties": True,
+                                    },
+                                },
+                                "request": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fields": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {},
+                                                "additionalProperties": True,
+                                            },
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        },
+        target_model="gemini-2.0-flash",
+    )
+
+    assert path == "/v1beta/models/gemini-2.0-flash:generateContent"
+    tools = out_body["tools"][0]["functionDeclarations"]
+    exec_params = tools[0]["parameters"]
+    browser_params = tools[1]["parameters"]
+
+    assert "$schema" not in exec_params
+    assert "patternProperties" not in json.dumps(exec_params)
+    assert "propertyNames" not in json.dumps(exec_params)
+    assert "exclusiveMinimum" not in json.dumps(exec_params)
+    assert "additionalProperties" not in json.dumps(browser_params)
+    assert exec_params["properties"]["env"] == {"type": "object"}
+    assert exec_params["properties"]["timeout"] == {"type": "integer"}
+    assert browser_params["properties"]["fields"]["items"] == {"type": "object"}
+    assert (
+        browser_params["properties"]["request"]["properties"]["fields"]["items"]
+        == {"type": "object"}
+    )
+
+
+def test_convert_request_openai_to_gemini_strips_unsupported_response_schema_keywords():
+    path, out_body = convert_request_for_supplier(
+        request_protocol="openai",
+        supplier_protocol="gemini",
+        path="/v1/chat/completions",
+        body={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "Return JSON"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "type": "object",
+                        "properties": {
+                            "env": {
+                                "type": "object",
+                                "patternProperties": {
+                                    "^(.*)$": {"type": "string"}
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        },
+        target_model="gemini-2.0-flash",
+    )
+
+    assert path == "/v1beta/models/gemini-2.0-flash:generateContent"
+    response_schema = out_body["generationConfig"]["responseSchema"]
+    assert "$schema" not in response_schema
+    assert "patternProperties" not in json.dumps(response_schema)
+    assert response_schema["properties"]["env"] == {"type": "object"}
+
+
+def test_sanitize_gemini_request_body_is_public_helper():
+    out_body = sanitize_gemini_request_body(
+        {
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "exec",
+                            "parameters": {
+                                "$schema": "http://json-schema.org/draft-07/schema#",
+                                "type": "object",
+                                "properties": {
+                                    "env": {
+                                        "type": "object",
+                                        "additionalProperties": True,
+                                        "propertyNames": {"type": "string"},
+                                    }
+                                },
+                                "example": {"env": {"PATH": "/tmp"}},
+                            },
+                        }
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "responseSchema": {
+                    "type": "object",
+                    "properties": {
+                        "env": {
+                            "type": "object",
+                            "patternProperties": {"^(.*)$": {"type": "string"}},
+                        },
+                        "timeout": {"type": "integer", "exclusiveMinimum": 0},
+                    },
+                }
+            },
+        }
+    )
+
+    params = out_body["tools"][0]["functionDeclarations"][0]["parameters"]
+    response_schema = out_body["generationConfig"]["responseSchema"]
+    assert "$schema" not in params
+    assert "additionalProperties" not in json.dumps(params)
+    assert "propertyNames" not in json.dumps(params)
+    assert "patternProperties" not in json.dumps(response_schema)
+    assert "exclusiveMinimum" not in json.dumps(response_schema)
+    assert params["example"] == {"env": {"PATH": "/tmp"}}
+
+
 def test_convert_request_openai_completion_to_gemini():
     path, out_body = convert_request_for_supplier(
         request_protocol="openai",
@@ -1324,7 +2205,106 @@ async def test_convert_stream_gemini_to_anthropic():
 
 
 @pytest.mark.asyncio
-async def test_convert_stream_anthropic_to_gemini():
+async def test_openai_to_gemini_suppresses_empty_tool_buffering_chunks():
+    tool = {"function": {"name": "lookup", "arguments": '{"a": 1}'}}
+    events = [
+        _openai_stream_chunk({"content": "", "tool_calls": [tool]}),
+        _openai_stream_chunk({"content": "Checking."}),
+        _openai_stream_chunk({}, finish_reason="tool_calls"),
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        },
+    ]
+
+    chunks = await _converted_stream_events(events, source="openai", target="gemini")
+    text_chunk, finish_chunk, usage_chunk = chunks
+    assert text_chunk["candidates"][0]["content"]["parts"] == [{"text": "Checking."}]
+    finish = finish_chunk["candidates"][0]
+    assert finish["finishReason"] == "STOP"
+    assert finish["content"]["parts"] == [
+        {"functionCall": {"name": "lookup", "args": {"a": 1}}}
+    ]
+    assert usage_chunk["usageMetadata"] == {
+        "promptTokenCount": 2,
+        "candidatesTokenCount": 3,
+        "totalTokenCount": 5,
+    }
+
+
+def _openai_stream_chunk(delta, finish_reason=None):
+    return {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+
+async def _gemini_function_parts(*calls):
+    events = [_openai_stream_chunk({"tool_calls": [call]}) for call in calls]
+    events.append(_openai_stream_chunk({}, finish_reason="tool_calls"))
+    chunks = await _converted_stream_events(events, source="openai", target="gemini")
+    return [
+        part["functionCall"]
+        for chunk in chunks
+        for part in chunk["candidates"][0]["content"]["parts"]
+        if "functionCall" in part
+    ]
+
+
+@pytest.mark.parametrize(
+    "index_fields", [{}, {"index": False}], ids=["missing", "bool"]
+)
+@pytest.mark.parametrize("include_ids", [True, False], ids=["with-ids", "no-ids"])
+async def test_openai_to_gemini_keeps_unindexed_tool_calls_separate(
+    index_fields, include_ids
+):
+    calls = []
+    for value in [1, 2]:
+        call = {
+            **index_fields,
+            "function": {"name": "lookup", "arguments": json.dumps({"a": value})},
+        }
+        if include_ids:
+            call["id"] = f"call_{value}"
+        calls.append(call)
+
+    assert await _gemini_function_parts(*calls) == [
+        {"name": "lookup", "args": {"a": 1}},
+        {"name": "lookup", "args": {"a": 2}},
+    ]
+
+
+async def test_openai_to_gemini_joins_unindexed_argument_fragments():
+    assert await _gemini_function_parts(
+        {"function": {"name": "lookup", "arguments": '{"a":'}},
+        {"function": {"arguments": " 1}"}},
+    ) == [{"name": "lookup", "args": {"a": 1}}]
+
+
+async def test_openai_to_gemini_routes_unindexed_fragments_by_id_and_recency():
+    assert await _gemini_function_parts(
+        {"id": "call_1", "function": {"name": "lookup", "arguments": '{"a":'}},
+        {"id": "call_2", "function": {"arguments": '{"b":'}},
+        {"id": "call_1", "function": {"name": "lookup", "arguments": "1"}},
+        {"function": {"arguments": "}"}},
+        {"id": "call_2", "function": {"name": "other", "arguments": "2"}},
+        {"function": {"arguments": "}"}},
+    ) == [
+        {"name": "lookup", "args": {"a": 1}},
+        {"name": "other", "args": {"b": 2}},
+    ]
+
+
+async def test_openai_to_gemini_flushes_tool_calls_in_index_order():
+    assert await _gemini_function_parts(
+        {"index": 1, "function": {"name": "second", "arguments": '{"a": 2}'}},
+        {"index": 0, "function": {"name": "first", "arguments": '{"a": 1}'}},
+    ) == [
+        {"name": "first", "args": {"a": 1}},
+        {"name": "second", "args": {"a": 2}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_finish", [True, False], ids=["finish", "message-stop"])
+async def test_convert_stream_anthropic_to_gemini(include_finish):
     """Test chain conversion: Anthropic -> OpenAI -> Gemini stream."""
     upstream_events = [
         {
@@ -1352,12 +2332,36 @@ async def test_convert_stream_anthropic_to_gemini():
         },
         {"type": "content_block_stop", "index": 0},
         {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 2},
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "run",
+                "input": {},
+            },
         },
-        {"type": "message_stop"},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"command":'},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": ' "pwd"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
     ]
+    if include_finish:
+        upstream_events.append(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 2},
+            }
+        )
+    upstream_events.append({"type": "message_stop"})
     upstream = _agen([f"data: {json.dumps(e)}\n\n".encode() for e in upstream_events])
 
     out = b""
@@ -1373,17 +2377,16 @@ async def test_convert_stream_anthropic_to_gemini():
     payloads = decoder.feed(out)
     # Gemini stream format uses candidates[].content.parts[]
     gemini_chunks = [json.loads(p) for p in payloads if p.strip() != "[DONE]"]
-    assert len(gemini_chunks) > 0
-    # Find chunk with text content
-    text_found = False
-    for chunk in gemini_chunks:
-        candidates = chunk.get("candidates", [])
-        for cand in candidates:
-            parts = cand.get("content", {}).get("parts", [])
-            for part in parts:
-                if isinstance(part.get("text"), str) and part["text"]:
-                    text_found = True
-    assert text_found, "Expected Gemini stream to contain text parts"
+    parts = [
+        part
+        for chunk in gemini_chunks
+        for candidate in chunk["candidates"]
+        for part in candidate["content"]["parts"]
+    ]
+    assert {"text": "Hola"} in parts
+    assert [part["functionCall"] for part in parts if "functionCall" in part] == [
+        {"name": "run", "args": {"command": "pwd"}}
+    ]
 
 
 def test_convert_request_openai_responses_to_gemini():
@@ -1468,4 +2471,226 @@ def test_convert_response_gemini_to_anthropic():
     assert converted["role"] == "assistant"
     assert isinstance(converted["content"], list)
     assert converted["content"][0]["type"] == "text"
+    assert converted["usage"]["input_tokens"] == 3
     assert "Hello from Gemini" in converted["content"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Anthropic tool-schema sanitization (top-level anyOf/oneOf/allOf)
+# ---------------------------------------------------------------------------
+
+
+def _share_artifact_schema():
+    """The real schema from the Osaurus `share_artifact` tool that triggered the
+    Anthropic 400 (top-level anyOf)."""
+    return {
+        "additionalProperties": False,
+        "anyOf": [
+            {"required": ["path"]},
+            {"required": ["content", "filename"]},
+        ],
+        "properties": {
+            "content": {"type": "string"},
+            "path": {"type": "string"},
+            "filename": {"type": "string"},
+        },
+        "required": [],
+        "type": "object",
+    }
+
+
+def test_sanitize_anthropic_tool_schema_strips_top_level_anyof():
+    schema = _share_artifact_schema()
+    out = sanitize_anthropic_tool_schema(schema)
+
+    assert "anyOf" not in out
+    assert "oneOf" not in out
+    assert "allOf" not in out
+    assert out["type"] == "object"
+    assert out["required"] == []
+    # all branch + top-level properties survive
+    assert set(out["properties"]) >= {"content", "path", "filename"}
+    # input is not mutated
+    assert "anyOf" in schema
+
+
+def test_sanitize_anthropic_tool_schema_merges_branch_properties():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "oneOf": [
+            {"properties": {"b": {"type": "integer"}}, "required": ["b"]},
+            {"properties": {"c": {"type": "boolean"}}},
+        ],
+    }
+    out = sanitize_anthropic_tool_schema(schema)
+    assert set(out["properties"]) == {"a", "b", "c"}
+    assert out["required"] == []
+    assert "oneOf" not in out
+
+
+def test_sanitize_anthropic_tool_schema_preserves_nested_combinators():
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        },
+    }
+    out = sanitize_anthropic_tool_schema(schema)
+    # nested anyOf is valid for Anthropic and must be left intact
+    assert "anyOf" in out["properties"]["x"]
+
+
+def test_sanitize_anthropic_tool_schema_noop_without_combinators():
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    out = sanitize_anthropic_tool_schema(schema)
+    assert out == schema
+
+
+def test_sanitize_anthropic_tools_end_to_end():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "share_artifact",
+                "parameters": _share_artifact_schema(),
+            },
+        }
+    ]
+    out = sanitize_anthropic_tools(tools)
+    params = out[0]["function"]["parameters"]
+    assert "anyOf" not in json.dumps(params)
+    # original untouched
+    assert "anyOf" in tools[0]["function"]["parameters"]
+
+
+def test_sanitize_anthropic_tools_skips_malformed_entries():
+    tools = [
+        "not-a-dict",
+        {"type": "function"},  # no function dict
+        {"type": "function", "function": {"name": "x"}},  # no parameters
+    ]
+    # must not raise
+    out = sanitize_anthropic_tools(tools)
+    assert len(out) == 3
+
+
+@pytest.mark.asyncio
+async def test_convert_stream_openai_to_anthropic_carries_usage_from_empty_choices_chunk():
+    """Regression: OpenAI streams report the real usage in a final chunk whose
+    `choices` is `[]` (often after the finish_reason chunk). That usage — including
+    cached tokens — must survive the OpenAI→Anthropic conversion and be readable by
+    the billing accumulator. See plan crispy-petting-mccarthy."""
+    content_chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "claude-opus-4-8",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+        "usage": None,
+    }
+    finish_chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "claude-opus-4-8",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": None,
+    }
+    # Real usage arrives last, with empty choices.
+    usage_chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "claude-opus-4-8",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 373372,
+            "completion_tokens": 891,
+            "total_tokens": 374263,
+            "prompt_tokens_details": {"cached_tokens": 373245},
+        },
+    }
+    upstream = _agen(
+        [
+            f"data: {json.dumps(content_chunk)}\n\n".encode(),
+            f"data: {json.dumps(finish_chunk)}\n\n".encode(),
+            f"data: {json.dumps(usage_chunk)}\n\n".encode(),
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    # The accumulator consumes the CONVERTED (Anthropic) stream, exactly as
+    # proxy_service.process_request_stream does for a cross-protocol request.
+    acc = StreamUsageAccumulator(protocol="anthropic", model="claude-opus-4-8")
+    async for c in convert_stream_for_user(
+        request_protocol="anthropic",
+        supplier_protocol="openai",
+        upstream=upstream,
+        model="claude-opus-4-8",
+    ):
+        acc.feed(c)
+
+    result = acc.finalize()
+    assert result.input_tokens == 373372
+    assert result.output_tokens == 891
+    assert result.usage_details is not None
+    assert result.usage_details["cache_read_input_tokens"] == 373245
+
+
+@pytest.mark.asyncio
+async def test_convert_stream_openai_to_anthropic_empty_stream_no_spurious_message_delta():
+    """An empty/contentless upstream must emit only message_stop — never a
+    message_delta without a preceding message_start (which would be malformed
+    Anthropic SSE). Guards the trailing-flush logic."""
+    upstream = _agen([b"data: [DONE]\n\n"])
+
+    out = b""
+    async for c in convert_stream_for_user(
+        request_protocol="anthropic",
+        supplier_protocol="openai",
+        upstream=upstream,
+        model="claude-opus-4-8",
+    ):
+        out += c
+
+    decoder = SSEDecoder()
+    events = [
+        json.loads(p)["type"]
+        for p in decoder.feed(out)
+        if p.strip() != "[DONE]"
+    ]
+    assert events == ["message_stop"]
+
+
+@pytest.mark.asyncio
+async def test_convert_stream_openai_to_anthropic_usage_without_finish_reason():
+    """Some suppliers emit the usage chunk (empty choices) without ever sending a
+    finish_reason. Usage must still be carried into the terminal message_delta."""
+    content_chunk = {
+        "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+    }
+    usage_chunk = {
+        "choices": [],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 5},
+    }
+    upstream = _agen(
+        [
+            f"data: {json.dumps(content_chunk)}\n\n".encode(),
+            f"data: {json.dumps(usage_chunk)}\n\n".encode(),
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    acc = StreamUsageAccumulator(protocol="anthropic", model="claude-opus-4-8")
+    async for c in convert_stream_for_user(
+        request_protocol="anthropic",
+        supplier_protocol="openai",
+        upstream=upstream,
+        model="claude-opus-4-8",
+    ):
+        acc.feed(c)
+
+    result = acc.finalize()
+    assert result.input_tokens == 100
+    assert result.output_tokens == 5

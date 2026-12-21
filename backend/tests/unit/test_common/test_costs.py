@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from app.common.costs import (
     BILLING_MODE_PER_IMAGE,
     BILLING_MODE_PER_REQUEST,
@@ -6,6 +8,7 @@ from app.common.costs import (
     ResolvedBilling,
     calculate_cost,
     calculate_cost_from_billing,
+    estimate_input_cost_from_billing,
     resolve_billing,
     resolve_price,
 )
@@ -243,6 +246,28 @@ def test_per_image_billing_ignores_tokens():
     assert cost.total_cost == 0.1
     assert cost.input_cost == 0.0
     assert cost.output_cost == 0.0
+
+
+def test_estimate_input_cost_from_billing_keeps_sub_q4_precision():
+    billing = ResolvedBilling(
+        billing_mode=BILLING_MODE_TOKEN_FLAT,
+        price_source="SupplierOverride",
+        input_price=1.0,
+        output_price=0.0,
+    )
+
+    estimate = estimate_input_cost_from_billing(
+        input_tokens=1,
+        billing=billing,
+    )
+    rounded = calculate_cost_from_billing(
+        input_tokens=1,
+        output_tokens=0,
+        billing=billing,
+    )
+
+    assert estimate == Decimal("0.000001")
+    assert rounded.input_cost == 0.0001
 
 
 # ==================== Cached Token Billing Tests ====================
@@ -728,240 +753,320 @@ class TestCalculateCostFromBillingWithCache:
         assert cost.cached_input_cost == 0.6
 
 
-# ==================== Anthropic Cache Billing Tests ====================
-# Anthropic has two distinct cache token types, both SEPARATE FROM input_tokens:
-#   cache_read_tokens: tokens read from prompt cache (billed at cached_input_price, discount)
-#   cache_creation_tokens: tokens written to prompt cache (billed at cache_creation_price, surcharge)
-# OpenAI-style cached_tokens are PART OF input_tokens (split billing, handled above).
+# ==================== Cache Creation (Cache WRITE) Pricing Tests ====================
 
 
-class TestAnthropicCacheReadTokens:
-    """Anthropic cache_read_tokens are ADDITIVE to input_tokens, not split from them."""
+class TestCacheCreationBilling:
+    """cache_creation_input_tokens billed at cache_creation_input_price."""
 
-    def test_basic_cache_read_additive(self):
-        """
-        Anthropic: input_tokens=100k (fresh), cache_read_tokens=500k (separate).
-        cache_read uses cached_output_price (UI: Cache Read Price).
-        Total = 100k*5/1M + 500k*1/1M = 0.5 + 0.5 = 1.0
-        """
-        cost = calculate_cost(
-            input_tokens=100_000,
-            output_tokens=0,
-            input_price=5.0,
-            output_price=0.0,
-            cache_billing_enabled=True,
-            cache_read_tokens=500_000,
-            cached_output_price=1.0,
-        )
-        # fresh input: 100k/1M * 5 = 0.5
-        # cache read: 500k/1M * 1 = 0.5
-        assert cost.input_cost == 1.0
-        assert cost.cached_input_cost == 0.5
-        assert cost.total_cost == 1.0
-        assert cost.cache_creation_cost == 0.0
-
-    def test_cache_read_fallback_to_input_price(self):
-        """When cached_output_price is None, cache_read_tokens fall back to output_price then input_price."""
-        cost = calculate_cost(
-            input_tokens=100_000,
-            output_tokens=0,
-            input_price=5.0,
-            output_price=5.0,
-            cache_billing_enabled=True,
-            cache_read_tokens=200_000,
-            cached_output_price=None,
-        )
-        # fresh: 100k/1M * 5 = 0.5
-        # cache read: 200k/1M * 5 = 1.0 (falls back to output_price)
-        assert cost.input_cost == 1.5
-        assert cost.cached_input_cost == 1.0
-
-    def test_cache_read_disabled_when_cache_billing_off(self):
-        """cache_read_tokens are ignored when cache_billing_enabled=False."""
-        cost = calculate_cost(
-            input_tokens=100_000,
-            output_tokens=0,
-            input_price=5.0,
-            output_price=0.0,
-            cache_billing_enabled=False,
-            cache_read_tokens=500_000,
-            cached_input_price=1.0,
-        )
-        # Only fresh input is billed
-        assert cost.input_cost == 0.5
-        assert cost.cached_input_cost == 0.0
-
-
-class TestAnthropicCacheCreationTokens:
-    """cache_creation_tokens are ADDITIVE to input_tokens, billed at cache_creation_price."""
-
-    def test_basic_cache_creation(self):
-        """
-        Anthropic: input_tokens=1M (fresh), cache_creation_tokens=200k.
-        Creation price = $3.75/1M (25% surcharge over $3/1M input).
-        Total input = 1M*3/1M + 200k*3.75/1M = 3.0 + 0.75 = 3.75
-        """
-        cost = calculate_cost(
-            input_tokens=1_000_000,
-            output_tokens=0,
-            input_price=3.0,
-            output_price=0.0,
-            cache_billing_enabled=True,
-            cache_creation_tokens=200_000,
-            cache_creation_price=3.75,
-        )
-        # fresh: 1M/1M * 3 = 3.0
-        # creation: 200k/1M * 3.75 = 0.75
-        assert cost.input_cost == 3.75
-        assert cost.cache_creation_cost == 0.75
-        assert cost.cached_input_cost == 0.0
-        assert cost.total_cost == 3.75
-
-    def test_cache_creation_fallback_to_input_price(self):
-        """When cache_creation_price is None, creation tokens fall back to input_price."""
-        cost = calculate_cost(
-            input_tokens=1_000_000,
-            output_tokens=0,
-            input_price=3.0,
-            output_price=0.0,
-            cache_billing_enabled=True,
-            cache_creation_tokens=500_000,
-            cache_creation_price=None,
-        )
-        # fresh: 1M/1M * 3 = 3.0
-        # creation: 500k/1M * 3 = 1.5 (falls back to input_price)
-        assert cost.input_cost == 4.5
-        assert cost.cache_creation_cost == 1.5
-
-    def test_cache_creation_disabled_when_cache_billing_off(self):
-        """cache_creation_tokens are ignored when cache_billing_enabled=False."""
-        cost = calculate_cost(
-            input_tokens=1_000_000,
-            output_tokens=0,
-            input_price=3.0,
-            output_price=0.0,
-            cache_billing_enabled=False,
-            cache_creation_tokens=200_000,
-            cache_creation_price=3.75,
-        )
-        assert cost.input_cost == 3.0
-        assert cost.cache_creation_cost == 0.0
-
-
-class TestAnthropicFullCacheScenario:
-    """Combined Anthropic scenario: fresh + cache_read + cache_creation + output."""
-
-    def test_full_anthropic_billing(self):
-        """
-        Realistic claude-3-5-sonnet request with prompt caching:
-          input_tokens = 1000 (fresh context this turn)
-          cache_read_tokens = 90000 (prompt cached from previous turn)
-          cache_creation_tokens = 10000 (new system prompt being cached)
-          output_tokens = 500
-          input_price = 3.0 $/1M
-          cached_output_price = 0.30 $/1M  → UI "Cache Read Price"  (90% discount)
-          cached_input_price  = 3.75 $/1M  → UI "Cache Write Price" (25% surcharge)
-        """
-        cost = calculate_cost(
-            input_tokens=1_000,
-            output_tokens=500,
-            input_price=3.0,
-            output_price=15.0,
-            cache_billing_enabled=True,
-            cache_read_tokens=90_000,
-            cached_output_price=0.30,
-            cache_creation_tokens=10_000,
-            cached_input_price=3.75,
-        )
-        # fresh input:    1000/1M * 3.0    = 0.003
-        # cache read:  90000/1M * 0.30     = 0.027
-        # cache create: 10000/1M * 3.75    = 0.0375
-        # output:         500/1M * 15.0    = 0.0075
-        # total input cost = 0.003 + 0.027 + 0.0375 = 0.0675
-        # total = 0.0675 + 0.0075 = 0.0750
-        assert cost.cache_creation_cost == 0.0375
-        assert cost.cached_input_cost == 0.027
-        assert cost.output_cost == 0.0075
-        assert cost.total_cost == 0.075
-
-    def test_only_cache_creation_no_read(self):
-        """Only cache_creation_tokens (no cache_read): just a surcharge on top of fresh input."""
+    def test_write_tokens_billed_at_write_price(self):
+        """300k cache-write @ $6/1M + 200k regular @ $5/1M = $1.80 + $1.00 = $2.80"""
         cost = calculate_cost(
             input_tokens=500_000,
             output_tokens=0,
-            input_price=3.0,
+            input_price=5.0,
             output_price=0.0,
             cache_billing_enabled=True,
-            cache_creation_tokens=100_000,
-            cache_creation_price=3.75,
+            cached_input_tokens=0,
+            cache_creation_input_tokens=300_000,
+            cache_creation_input_price=6.0,
         )
-        # fresh: 500k/1M * 3 = 1.5
-        # creation: 100k/1M * 3.75 = 0.375
-        assert cost.input_cost == 1.875
-        assert cost.cache_creation_cost == 0.375
+        # write: 300k/1M * 6 = 1.8
+        # regular: 200k/1M * 5 = 1.0
+        assert cost.input_cost == 2.8
+        assert cost.cached_input_cost == 1.8  # write cost folded into cached_input_cost
+        assert cost.total_cost == 2.8
+
+    def test_read_and_write_independent(self):
+        """read @ read price, write @ write price — both billed correctly."""
+        cost = calculate_cost(
+            input_tokens=1_000_000,
+            output_tokens=0,
+            input_price=5.0,
+            output_price=0.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=400_000,
+            cached_input_price=1.0,
+            cache_creation_input_tokens=200_000,
+            cache_creation_input_price=6.0,
+        )
+        # read: 400k/1M * 1.0 = 0.4
+        # write: 200k/1M * 6.0 = 1.2
+        # regular: 400k/1M * 5.0 = 2.0
+        # total input_cost = 3.6
+        # cached_input_cost (read+write) = 1.6
+        assert cost.input_cost == 3.6
+        assert cost.cached_input_cost == 1.6
+        assert cost.total_cost == 3.6
+
+    def test_write_falls_back_to_read_price(self):
+        """When cache_creation_input_price is None, write tokens use cached_input_price."""
+        cost = calculate_cost(
+            input_tokens=1_000_000,
+            output_tokens=0,
+            input_price=5.0,
+            output_price=0.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=0,
+            cache_creation_input_tokens=500_000,
+            cached_input_price=2.0,
+            # cache_creation_input_price omitted → falls back to cached_input_price
+        )
+        # write: 500k/1M * 2.0 = 1.0
+        # regular: 500k/1M * 5.0 = 2.5
+        assert cost.input_cost == 3.5
+        assert cost.cached_input_cost == 1.0
+
+    def test_write_falls_back_to_input_price(self):
+        """When neither write nor read price set, write uses input_price."""
+        cost = calculate_cost(
+            input_tokens=1_000_000,
+            output_tokens=0,
+            input_price=5.0,
+            output_price=0.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=0,
+            cache_creation_input_tokens=400_000,
+            # both cached_input_price and cache_creation_input_price None
+        )
+        # write: 400k/1M * 5.0 = 2.0
+        # regular: 600k/1M * 5.0 = 3.0
+        assert cost.input_cost == 5.0
+        assert cost.cached_input_cost == 2.0
+
+    def test_write_capped_at_input_tokens(self):
+        """Write tokens capped at input_tokens."""
+        cost = calculate_cost(
+            input_tokens=100_000,
+            output_tokens=0,
+            input_price=5.0,
+            output_price=0.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=0,
+            cache_creation_input_tokens=200_000,  # > input_tokens
+            cache_creation_input_price=6.0,
+        )
+        # capped: 100k write, 0 regular
+        assert cost.cached_input_cost == 0.6  # 100k/1M * 6.0
+        assert cost.input_cost == 0.6
+
+    def test_write_disabled_when_cache_billing_disabled(self):
+        """cache_billing_enabled=False ignores write tokens entirely."""
+        cost = calculate_cost(
+            input_tokens=1_000_000,
+            output_tokens=0,
+            input_price=5.0,
+            output_price=0.0,
+            cache_billing_enabled=False,
+            cache_creation_input_tokens=500_000,
+            cache_creation_input_price=6.0,
+        )
+        # All input billed at input_price: 1M/1M * 5 = 5.0
+        assert cost.input_cost == 5.0
         assert cost.cached_input_cost == 0.0
+        assert cost.total_cost == 5.0
 
 
-class TestResolveBillingCacheCreationPrice:
-    """resolve_billing should pass cache_creation_price through to ResolvedBilling."""
+# ==================== Anthropic separate (additive) cache tokens ====================
 
-    def test_model_cache_creation_price(self):
+
+class TestSeparateCacheTokens:
+    """cache_tokens_separate=True bills cache read/write in full alongside input.
+
+    Anthropic reports cache_read_input_tokens and cache_creation_input_tokens
+    separately from (and in addition to) input_tokens, so they must not be
+    capped against the small input_tokens value.
+    """
+
+    def test_anthropic_cache_billed_in_full(self):
+        # Real-world case: input=1, cache_creation=2186 @ $10, cache_read=87041
+        # @ $0.5, output=616 @ $25. The buggy OpenAI-cap path collapsed cache
+        # cost to ~0 and produced ~$0.0155.
+        cost = calculate_cost(
+            input_tokens=1,
+            output_tokens=616,
+            input_price=5.0,
+            output_price=25.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=87041,
+            cached_input_price=0.5,
+            cache_creation_input_tokens=2186,
+            cache_creation_input_price=10.0,
+            cache_tokens_separate=True,
+        )
+        # read:   87041/1M * 0.5  = 0.0435205 -> ceil 0.0436
+        # write:  2186/1M  * 10.0 = 0.02186   -> ceil 0.0219
+        # input:  1/1M     * 5.0  ~ 0          -> ceil 0.0001
+        # output: 616/1M   * 25.0 = 0.0154
+        assert cost.input_cost == 0.0656
+        assert cost.output_cost == 0.0154
+        assert cost.total_cost == 0.081
+        assert cost.cached_input_cost == 0.0655  # read 0.0436 + write 0.0219
+
+    def test_default_caps_like_openai(self):
+        """Without the flag, cache tokens are capped at input_tokens (legacy)."""
+        cost = calculate_cost(
+            input_tokens=1,
+            output_tokens=616,
+            input_price=5.0,
+            output_price=25.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=87041,
+            cached_input_price=0.5,
+            cache_creation_input_tokens=2186,
+            cache_creation_input_price=10.0,
+        )
+        # Cache tokens collapse against input_tokens=1; only output is billed.
+        assert cost.total_cost == 0.0155
+
+    def test_unified_usage_bills_anthropic_without_separate_flag(self):
+        """Normalized Anthropic usage derives regular input from total minus cache."""
+        cost = calculate_cost(
+            input_tokens=89_228,
+            output_tokens=616,
+            input_price=5.0,
+            output_price=25.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=87_041,
+            cached_input_price=0.5,
+            cache_creation_input_tokens=2_186,
+            cache_creation_input_price=10.0,
+        )
+        assert cost.input_cost == 0.0656
+        assert cost.output_cost == 0.0154
+        assert cost.total_cost == 0.081
+
+    def test_unified_openai_example(self):
+        """1429 prompt = 768 cache read + 661 regular input."""
+        cost = calculate_cost(
+            input_tokens=1429,
+            output_tokens=8,
+            input_price=5.0,
+            output_price=15.0,
+            cache_billing_enabled=True,
+            cached_input_tokens=768,
+            cached_input_price=1.0,
+        )
+        # input: ceil(768/1M*1) + ceil(661/1M*5) = 0.0008 + 0.0034
+        # output: ceil(8/1M*15) = 0.0002
+        assert cost.input_cost == 0.0042
+        assert cost.output_cost == 0.0002
+        assert cost.total_cost == 0.0044
+
+
+class TestResolveBillingCacheCreation:
+    """resolve_billing correctly resolves cache_creation_input_price."""
+
+    def test_provider_cache_creation_wins(self):
         billing = resolve_billing(
             input_tokens=1000,
-            model_input_price=3.0,
+            model_input_price=5.0,
             model_output_price=15.0,
+            provider_billing_mode="token_flat",
+            provider_per_request_price=None,
+            provider_tiered_pricing=None,
+            provider_input_price=5.0,
+            provider_output_price=15.0,
+            provider_cache_billing_enabled=True,
+            provider_cached_input_price=1.0,
+            provider_cache_creation_input_price=6.0,
+        )
+        assert billing.cache_creation_input_price == 6.0
+        assert billing.cached_input_price == 1.0
+
+    def test_model_fallback_for_cache_creation(self):
+        """No provider override → model cache_creation_input_price used."""
+        billing = resolve_billing(
+            input_tokens=1000,
+            model_input_price=5.0,
+            model_output_price=15.0,
+            model_billing_mode="token_flat",
             model_cache_billing_enabled=True,
-            model_cached_input_price=0.30,
-            model_cache_creation_price=3.75,
+            model_cached_input_price=1.0,
+            model_cache_creation_input_price=6.0,
             provider_billing_mode=None,
             provider_per_request_price=None,
             provider_tiered_pricing=None,
             provider_input_price=None,
             provider_output_price=None,
         )
-        assert billing.cache_billing_enabled is True
-        assert billing.cached_input_price == 0.30
-        assert billing.cache_creation_price == 3.75
+        assert billing.cache_creation_input_price == 6.0
+        assert billing.cached_input_price == 1.0
 
-    def test_provider_cache_creation_price_overrides_model(self):
+    def test_tiered_with_cache_creation(self):
+        """Tiered pricing resolves cache_creation_input_price from tier."""
+        billing = resolve_billing(
+            input_tokens=500_000,
+            model_input_price=None,
+            model_output_price=None,
+            model_billing_mode="token_tiered",
+            model_tiered_pricing=[
+                {
+                    "max_input_tokens": 1_000_000,
+                    "input_price": 3.0,
+                    "output_price": 4.0,
+                    "cached_input_price": 1.0,
+                    "cache_creation_input_price": 6.0,
+                }
+            ],
+            provider_billing_mode=None,
+            provider_per_request_price=None,
+            provider_tiered_pricing=None,
+            provider_input_price=None,
+            provider_output_price=None,
+        )
+        assert billing.cached_input_price == 1.0
+        assert billing.cache_creation_input_price == 6.0
+
+    def test_inherit_model_default_clears_provider_cache_creation(self):
+        """inherit_model_default zeroes out provider cache_creation_input_price."""
         billing = resolve_billing(
             input_tokens=1000,
-            model_input_price=3.0,
+            model_input_price=5.0,
             model_output_price=15.0,
             model_billing_mode="token_flat",
             model_cache_billing_enabled=True,
-            model_cache_creation_price=3.75,
-            provider_billing_mode="token_flat",
+            model_cached_input_price=1.0,
+            model_cache_creation_input_price=6.0,
+            provider_billing_mode="inherit_model_default",
             provider_per_request_price=None,
             provider_tiered_pricing=None,
-            provider_input_price=3.0,
-            provider_output_price=15.0,
+            provider_input_price=None,
+            provider_output_price=None,
             provider_cache_billing_enabled=True,
-            provider_cache_creation_price=4.0,  # Override
+            provider_cached_input_price=99.0,
+            provider_cache_creation_input_price=99.0,
         )
-        assert billing.cache_creation_price == 4.0  # Provider wins
+        # Provider override cleared; model values used
+        assert billing.cached_input_price == 1.0
+        assert billing.cache_creation_input_price == 6.0
 
-    def test_cache_creation_price_via_calculate_cost_from_billing(self):
+
+class TestCalculateCostFromBillingWithCacheCreation:
+    """calculate_cost_from_billing threads cache_creation_input_tokens/price."""
+
+    def test_calculate_cost_from_billing_write(self):
         billing = ResolvedBilling(
             billing_mode=BILLING_MODE_TOKEN_FLAT,
             price_source="SupplierOverride",
-            input_price=3.0,
+            input_price=5.0,
             output_price=15.0,
             cache_billing_enabled=True,
-            cached_input_price=3.75,   # UI "Cache Write Price"
-            cached_output_price=0.30,  # UI "Cache Read Price"
+            cached_input_price=1.0,
+            cache_creation_input_price=6.0,
         )
         cost = calculate_cost_from_billing(
-            input_tokens=1_000,
-            output_tokens=500,
+            input_tokens=1_000_000,
+            output_tokens=0,
             billing=billing,
-            cache_read_tokens=90_000,
-            cache_creation_tokens=10_000,
+            cached_input_tokens=300_000,
+            cache_creation_input_tokens=200_000,
         )
-        # fresh: 1k/1M * 3 = 0.003
-        # read:  90k/1M * 0.30 = 0.027   (cached_output_price)
-        # write: 10k/1M * 3.75 = 0.0375  (cached_input_price)
-        # output: 500/1M * 15 = 0.0075
-        assert cost.cache_creation_cost == 0.0375
-        assert cost.cached_input_cost == 0.027
-        assert cost.total_cost == 0.075
+        # read: 300k/1M * 1 = 0.3
+        # write: 200k/1M * 6 = 1.2
+        # regular: 500k/1M * 5 = 2.5
+        # total: 4.0
+        # cached_input_cost (read+write) = 1.5
+        assert cost.input_cost == 4.0
+        assert cost.cached_input_cost == 1.5
+        assert cost.total_cost == 4.0

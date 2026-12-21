@@ -19,7 +19,8 @@ def _make_log_data(**overrides) -> RequestLogCreate:
         request_time=datetime.now(timezone.utc),
         api_key_id=1,
         api_key_name="test-key",
-        requested_model="gpt-4",
+        requested_model="gpt-latest",
+        resolved_model="gpt-4",
         target_model="gpt-4",
         provider_id=1,
         provider_name="OpenAI",
@@ -57,6 +58,8 @@ async def test_create_stores_detail_separately(db_session):
         select(RequestLogORM).where(RequestLogORM.id == log.id)
     )
     entity = result.scalar_one()
+    assert entity.requested_model == "gpt-latest"
+    assert entity.resolved_model == "gpt-4"
     assert entity.request_body is None
     assert entity.response_body is None
     assert entity.request_headers is None
@@ -95,6 +98,7 @@ async def test_create_returns_full_model_with_detail(db_session):
     assert created.request_body == {"messages": [{"role": "user", "content": "hello"}]}
     assert created.response_body == '{"result":"ok"}'
     assert created.error_info == "some error"
+    assert created.resolved_model == "gpt-4"
     assert created.request_headers == {"authorization": "Bearer ***"}
 
 
@@ -130,7 +134,8 @@ async def test_query_returns_summary_only(db_session):
     item = items[0]
     # Summary fields should be present
     assert item.id is not None
-    assert item.requested_model == "gpt-4"
+    assert item.requested_model == "gpt-latest"
+    assert item.resolved_model == "gpt-4"
     assert item.response_status == 200
     assert item.input_tokens == 10
     assert item.output_tokens == 20
@@ -175,6 +180,39 @@ async def test_cleanup_deletes_both_tables(db_session):
         select(RequestLogDetailORM).where(RequestLogDetailORM.log_id == recent_log.id)
     )
     assert detail_result2.scalar_one_or_none() is not None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_detail_only_keeps_summary_log(db_session):
+    """Verify detail-only cleanup removes request_log_details but keeps request_logs."""
+    from datetime import timedelta
+
+    repo = SQLAlchemyLogRepository(db_session)
+
+    old_time = datetime.now(timezone.utc) - timedelta(days=10)
+    created = await repo.create(_make_log_data(
+        request_time=old_time,
+        trace_id="detail-only-old-trace",
+    ))
+
+    deleted_count = await repo.cleanup_old_log_details(7)
+    assert deleted_count == 1
+
+    log_result = await db_session.execute(
+        select(RequestLogORM).where(RequestLogORM.id == created.id)
+    )
+    assert log_result.scalar_one_or_none() is not None
+
+    detail_result = await db_session.execute(
+        select(RequestLogDetailORM).where(RequestLogDetailORM.log_id == created.id)
+    )
+    assert detail_result.scalar_one_or_none() is None
+
+    fetched = await repo.get_by_id(created.id)
+    assert fetched is not None
+    assert fetched.detail_available is False
+    assert fetched.request_body is None
+    assert fetched.response_body is None
 
 
 @pytest.mark.asyncio

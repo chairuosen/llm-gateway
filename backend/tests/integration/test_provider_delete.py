@@ -46,6 +46,7 @@ async def test_delete_provider_preserves_request_history(db_session, monkeypatch
     assert await db_session.get(ServiceProvider, providers[0].id) is None
     for log in logs:
         await db_session.refresh(log)
-    assert logs[0].provider_id is None
+    # Upstream removes the FK so historical provider IDs survive deletion.
+    assert logs[0].provider_id == providers[0].id
     assert logs[0].provider_name == "removed"
     assert logs[1].provider_id == providers[1].id

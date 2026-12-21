@@ -8,6 +8,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Optional
 
+from app.domain.provider import DEFAULT_RESPONSE_TIMEOUT_SECONDS
+
 
 @dataclass
 class ProviderResponse:
@@ -29,6 +31,8 @@ class ProviderResponse:
     total_time_ms: Optional[int] = None
     # Error message
     error: Optional[str] = None
+    # Transport evidence, distinct from an upstream HTTP 504 response.
+    interrupted: bool = False
     
     @property
     def is_success(self) -> bool:
@@ -61,6 +65,7 @@ class ProviderClient(ABC):
         response_mode: str = "parsed",
         extra_headers: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> ProviderResponse:
         """
         Forward request to upstream provider
@@ -78,6 +83,7 @@ class ProviderClient(ABC):
             response_mode: Response mode, "parsed" (parse JSON) or "raw" (return raw bytes)
             extra_headers: Extra headers
             proxy_config: httpx proxy configuration
+            response_timeout_seconds: No-response timeout in seconds
         
         Returns:
             ProviderResponse: Provider response
@@ -118,6 +124,7 @@ class ProviderClient(ABC):
         target_model: str,
         extra_headers: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> AsyncGenerator[tuple[bytes, ProviderResponse], None]:
         """
         Forward streaming request to upstream provider
@@ -132,6 +139,7 @@ class ProviderClient(ABC):
             target_model: Target model name
             extra_headers: Extra headers
             proxy_config: httpx proxy configuration
+            response_timeout_seconds: No-response timeout in seconds
         
         Yields:
             tuple[bytes, ProviderResponse]: (Data chunk, Response info)
@@ -154,6 +162,21 @@ class ProviderClient(ABC):
         new_body = body.copy()
         new_body["model"] = target_model
         return new_body
+
+    def _resolve_timeout(self, response_timeout_seconds: Optional[int] = None) -> int:
+        """
+        Resolve the upstream no-response timeout.
+
+        httpx applies numeric timeout values to connect, read, write and pool
+        operations. For streaming, the read timeout is enforced between bytes
+        from upstream, which matches the gateway's no-response behavior.
+        """
+        timeout = (
+            response_timeout_seconds
+            if response_timeout_seconds is not None
+            else getattr(self, "timeout", DEFAULT_RESPONSE_TIMEOUT_SECONDS)
+        )
+        return max(1, int(timeout))
     
     def _prepare_headers(
         self,
@@ -177,7 +200,16 @@ class ProviderClient(ABC):
         new_headers = dict(headers)
         
         # Remove original authentication headers and auto-generated headers
-        keys_to_remove = ["authorization", "x-api-key", "api-key", "content-length", "host", "content-type", "accept-encoding"]
+        keys_to_remove = [
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "x-user-id",
+            "content-length",
+            "host",
+            "content-type",
+            "accept-encoding",
+        ]
         for key in list(new_headers.keys()):
             if key.lower() in keys_to_remove:
                 del new_headers[key]
@@ -189,5 +221,9 @@ class ProviderClient(ABC):
         # Merge extra headers (overwrite existing)
         if extra_headers:
             new_headers.update(extra_headers)
+
+        for key in list(new_headers.keys()):
+            if key.lower() == "x-user-id":
+                del new_headers[key]
         
         return new_headers

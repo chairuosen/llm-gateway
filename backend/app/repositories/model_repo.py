@@ -15,6 +15,7 @@ from app.domain.model import (
     ModelMappingProviderCreate,
     ModelMappingProviderUpdate,
     ModelMappingProviderResponse,
+    ModelAliasTarget,
 )
 
 
@@ -42,7 +43,8 @@ class ModelRepository(ABC):
         requested_model: Optional[str] = None,
         target_model_name: Optional[str] = None,
         model_type: Optional[str] = None,
-        strategy: Optional[str] = None
+        strategy: Optional[str] = None,
+        sort_by: Optional[str] = None,
     ) -> Tuple[List[ModelMapping], int]:
         """Get Model Mapping List"""
         pass
@@ -55,6 +57,16 @@ class ModelRepository(ABC):
     @abstractmethod
     async def delete_mapping(self, requested_model: str) -> bool:
         """Delete Model Mapping (Cascades delete associated provider mappings)"""
+        pass
+
+    @abstractmethod
+    async def get_aliases_for_target(self, requested_model: str) -> List[ModelMapping]:
+        """Get aliases that reference a concrete model."""
+        pass
+
+    @abstractmethod
+    async def get_alias_targets(self) -> List[ModelAliasTarget]:
+        """Get all concrete models as lightweight alias targets."""
         pass
     
     # ============ Model-Provider Mapping ============

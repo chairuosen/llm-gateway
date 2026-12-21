@@ -5,6 +5,7 @@ Uses APScheduler to manage scheduled tasks, such as log cleanup and KV store cle
 """
 
 import logging
+from datetime import timedelta
 from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -12,6 +13,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import get_settings
+from app.common.time import utc_now
 from app.db.session import get_db
 from app.repositories.sqlalchemy.kv_store_repo import SQLAlchemyKVStoreRepository
 from app.repositories.sqlalchemy.log_repo import SQLAlchemyLogRepository
@@ -23,6 +25,15 @@ logger = logging.getLogger(__name__)
 _scheduler: Optional[AsyncIOScheduler] = None
 
 
+async def expire_request_logs_task():
+    # Give normal completion and the Redis writer time to commit.
+    cutoff = utc_now() - timedelta(minutes=5)
+    async for db in get_db():
+        count = await SQLAlchemyLogRepository(db).expire_overdue(cutoff)
+        if count:
+            logger.warning("Closed %s overdue request logs with no recorded result", count)
+
+
 async def cleanup_logs_task():
     """
     Scheduled Log Cleanup Task
@@ -31,7 +42,9 @@ async def cleanup_logs_task():
     """
     settings = get_settings()
     logger.info(
-        f"Starting scheduled log cleanup task (retention: {settings.LOG_RETENTION_DAYS} days)"
+        "Starting scheduled log cleanup task (log retention: %s days, detail retention: %s days)",
+        settings.LOG_RETENTION_DAYS,
+        settings.LOG_DETAIL_RETENTION_DAYS,
     )
 
     try:
@@ -41,11 +54,18 @@ async def cleanup_logs_task():
             log_repo = SQLAlchemyLogRepository(db)
             log_service = LogService(log_repo)
 
-            # Execute cleanup
+            # Execute cleanup in two phases: prune heavy detail rows first, then old logs.
+            detail_deleted_count = await log_service.cleanup_old_log_details(
+                settings.LOG_DETAIL_RETENTION_DAYS
+            )
             deleted_count = await log_service.cleanup_old_logs(
                 settings.LOG_RETENTION_DAYS
             )
-            logger.info(f"Log cleanup task completed: {deleted_count} logs deleted")
+            logger.info(
+                "Log cleanup task completed: %s detail rows deleted, %s logs deleted",
+                detail_deleted_count,
+                deleted_count,
+            )
             break  # Only one iteration needed
 
     except Exception as e:
@@ -89,6 +109,10 @@ def start_scheduler():
 
     # Create scheduler
     _scheduler = AsyncIOScheduler()
+    _scheduler.add_job(expire_request_logs_task, "interval", seconds=60, max_instances=1)
+    if settings.COMMERCIAL_ENABLED:
+        from app.services.commercial import recover
+        _scheduler.add_job(recover, "interval", seconds=30, max_instances=1)
 
     # Add log cleanup task (Executes every configured interval)
     _scheduler.add_job(

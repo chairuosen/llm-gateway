@@ -5,7 +5,7 @@
 
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
@@ -27,14 +27,25 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ArrowLeft, Plus, Pencil, Trash2, RefreshCw, Copy as CopyIcon } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronsUp,
+  Loader2,
+  Plus,
+  Pencil,
+  PauseCircle,
+  Trash2,
+  TriangleAlert,
+} from 'lucide-react';
 import {
   BillingDisplay,
   ModelProviderForm,
   ModelMatchDialog,
   ModelTestDialog,
+  ProviderAvailabilityDialog,
 } from '@/components/models';
 import { ConfirmDialog, LoadingSpinner, ErrorState } from '@/components/common';
+import { updateModelProvider as updateModelProviderApi } from '@/lib/api';
 import {
   Dialog,
   DialogContent,
@@ -49,13 +60,12 @@ import {
   useModel,
   useModelStats,
   useModelProviderStats,
-  useProviders,
+  useProviderNames,
   useCreateModel,
   useCreateModelProvider,
   useUpdateModelProvider,
   useDeleteModelProvider,
 } from '@/lib/hooks';
-import { resetCircuitBreaker, getCircuitBreakerStates, resetMappingCircuitBreaker, openMappingCircuitBreaker, CircuitBreakerState } from '@/lib/api';
 import {
   ModelMappingProvider,
   ModelMappingProviderCreate,
@@ -84,7 +94,7 @@ import {
   arrayMove,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { GripVertical } from 'lucide-react';
+import { Copy as CopyIcon, GripVertical } from 'lucide-react';
 import { bulkReorderProviders } from '@/lib/api';
 
 function protocolLabel(
@@ -94,25 +104,22 @@ function protocolLabel(
   return getProviderProtocolLabel(protocol, configs);
 }
 
-function roundUpTo4Decimals(value: number) {
-  const factor = 10000;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
-}
-
-function formatUsdCeil4(value: number | null | undefined) {
-  if (value === null || value === undefined) return '-';
-  const num = Number(value);
-  if (Number.isNaN(num)) return '-';
-  return `$${roundUpTo4Decimals(num).toFixed(4)}`;
-}
-
-function formatPrice(value: number | null | undefined) {
-  return formatUsdCeil4(value);
-}
-
 function formatRate(value: number | null | undefined) {
   if (value === null || value === undefined) return '-';
   return `${(value * 100).toFixed(1)}%`;
+}
+
+/** True when the mapping is temporarily paused with a still-future window. */
+function isMappingPaused(mapping: ModelMappingProvider): boolean {
+  if (!mapping.is_active || !mapping.paused_until) return false;
+  return new Date(mapping.paused_until).getTime() > Date.now();
+}
+
+/** Minutes remaining in the pause window (>= 1), or null if not paused. */
+function pauseRemainingMinutes(mapping: ModelMappingProvider): number | null {
+  if (!isMappingPaused(mapping)) return null;
+  const ms = new Date(mapping.paused_until as string).getTime() - Date.now();
+  return Math.max(1, Math.round(ms / 60000));
 }
 
 
@@ -167,11 +174,26 @@ function ModelDetailContent() {
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingMapping, setDeletingMapping] = useState<ModelMappingProvider | null>(null);
-  const [cbResetting, setCbResetting] = useState(false);
-  const [cbStates, setCbStates] = useState<Record<string, CircuitBreakerState>>({});
-  const [cbTogglingId, setCbTogglingId] = useState<number | null>(null);
-  const [statusTogglingId, setStatusTogglingId] = useState<number | null>(null);
-  const cbPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [prioritizingMappingId, setPrioritizingMappingId] = useState<number | null>(null);
+  const [availabilityDialogOpen, setAvailabilityDialogOpen] = useState(false);
+  const [availabilityMapping, setAvailabilityMapping] =
+    useState<ModelMappingProvider | null>(null);
+
+  const { data: model, isLoading, isError, refetch } = useModel(requestedModel, {
+    refetchInterval: 30 * 1000,
+  });
+  const { data: modelStatsData } = useModelStats({ requested_model: requestedModel });
+  const { data: providerStatsData } = useModelProviderStats({ requested_model: requestedModel });
+  const { data: providerNames = [] } = useProviderNames();
+  const { configs: protocolConfigs } = useProviderProtocolConfigs();
+  const providersById = useMemo(() => {
+    const entries = providerNames.map((p) => [p.id, p] as const);
+    return new Map(entries);
+  }, [providerNames]);
+
+  const createMutation = useCreateModelProvider();
+  const updateMutation = useUpdateModelProvider();
+  const deleteMutation = useDeleteModelProvider();
   const [orderedProviders, setOrderedProviders] = useState<ModelMappingProvider[]>([]);
 
   const sensors = useSensors(
@@ -179,75 +201,6 @@ function ModelDetailContent() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const fetchCbStates = useCallback(async () => {
-    try {
-      const states = await getCircuitBreakerStates();
-      setCbStates(states);
-    } catch {
-      // silent fail – CB states are best-effort
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchCbStates();
-    cbPollRef.current = setInterval(fetchCbStates, 15000);
-    return () => { if (cbPollRef.current) clearInterval(cbPollRef.current); };
-  }, [fetchCbStates]);
-
-  const handleResetCircuitBreaker = async () => {
-    setCbResetting(true);
-    try {
-      await resetCircuitBreaker();
-      toast.success(t('detail.circuitBreakerReset'));
-      await fetchCbStates();
-    } catch {
-      toast.error(t('detail.circuitBreakerResetFailed'));
-    } finally {
-      setCbResetting(false);
-    }
-  };
-
-  const handleToggleMappingCb = async (mappingId: number, currentStatus: string) => {
-    setCbTogglingId(mappingId);
-    try {
-      if (currentStatus === 'CLOSED') {
-        await openMappingCircuitBreaker(mappingId);
-      } else {
-        await resetMappingCircuitBreaker(mappingId);
-      }
-      await fetchCbStates();
-    } catch {
-      toast.error(t('detail.circuitBreakerResetFailed'));
-    } finally {
-      setCbTogglingId(null);
-    }
-  };
-
-  const handleToggleStatus = async (mapping: ModelMappingProvider) => {
-    setStatusTogglingId(mapping.id);
-    try {
-      await updateMutation.mutateAsync({ id: mapping.id, data: { is_active: !mapping.is_active } });
-      refetch();
-    } catch {
-      // Errors are surfaced via mutation onError toast
-    } finally {
-      setStatusTogglingId(null);
-    }
-  };
-
-  const { data: model, isLoading, isError, refetch } = useModel(requestedModel);
-  const { data: modelStatsData } = useModelStats({ requested_model: requestedModel });
-  const { data: providerStatsData } = useModelProviderStats({ requested_model: requestedModel });
-  const { data: providersData } = useProviders();
-  const { configs: protocolConfigs } = useProviderProtocolConfigs();
-  const providersById = useMemo(() => {
-    const entries = providersData?.items?.map((p) => [p.id, p] as const) ?? [];
-    return new Map(entries);
-  }, [providersData?.items]);
-
-  const createMutation = useCreateModelProvider();
-  const updateMutation = useUpdateModelProvider();
-  const deleteMutation = useDeleteModelProvider();
   const createModelMutation = useCreateModel();
 
   // Sync ordered providers when model data loads
@@ -288,9 +241,70 @@ function ModelDetailContent() {
     setFormOpen(true);
   };
 
+  const handleOpenAvailability = (mapping: ModelMappingProvider) => {
+    setAvailabilityMapping(mapping);
+    setAvailabilityDialogOpen(true);
+  };
+
+  const handleAvailabilitySubmit = async (
+    data: ModelMappingProviderUpdate
+  ) => {
+    if (!availabilityMapping) return;
+    try {
+      await updateMutation.mutateAsync({ id: availabilityMapping.id, data });
+      setAvailabilityDialogOpen(false);
+      setAvailabilityMapping(null);
+      refetch();
+    } catch {
+      // Errors are surfaced via mutation onError toast
+    }
+  };
+
   const handleDeleteMapping = (mapping: ModelMappingProvider) => {
     setDeletingMapping(mapping);
     setDeleteDialogOpen(true);
+  };
+
+  const handlePrioritizeMapping = async (mapping: ModelMappingProvider) => {
+    if (!model || !model.providers || model.providers.length === 0 || model.strategy !== 'priority') {
+      return;
+    }
+
+    const reorderedMappings = [
+      mapping,
+      ...model.providers.filter((item) => item.id !== mapping.id),
+    ];
+
+    const priorityUpdates = reorderedMappings
+      .map((item, index) => ({
+        id: item.id,
+        priority: (index + 1) * 100,
+      }))
+      .filter((item) => {
+        const current = model.providers?.find((provider) => provider.id === item.id);
+        return current?.priority !== item.priority;
+      });
+
+    if (priorityUpdates.length === 0) {
+      return;
+    }
+
+    setPrioritizingMappingId(mapping.id);
+    try {
+      await Promise.all(
+        priorityUpdates.map((item) =>
+          updateModelProviderApi(item.id, {
+            priority: item.priority,
+          })
+        )
+      );
+      await refetch();
+      toast.success(t('detail.priorityPromoted'));
+    } catch {
+      toast.error(t('detail.priorityPromoteFailed'));
+    } finally {
+      setPrioritizingMappingId(null);
+    }
   };
 
   const handleSubmit = async (
@@ -342,6 +356,9 @@ function ModelDetailContent() {
         requested_model: newName,
         strategy: model.strategy,
         model_type: model.model_type,
+        alias_target_model: model.alias_target_model,
+        latency_routing: model.latency_routing,
+        disable_thinking: model.disable_thinking,
         is_active: model.is_active,
         input_price: model.input_price,
         output_price: model.output_price,
@@ -352,6 +369,7 @@ function ModelDetailContent() {
         cache_billing_enabled: model.cache_billing_enabled,
         cached_input_price: model.cached_input_price,
         cached_output_price: model.cached_output_price,
+        cache_creation_input_price: model.cache_creation_input_price,
       });
       if (model.providers && model.providers.length > 0) {
         for (const provider of model.providers) {
@@ -370,12 +388,13 @@ function ModelDetailContent() {
               cache_billing_enabled: provider.cache_billing_enabled,
               cached_input_price: provider.cached_input_price,
               cached_output_price: provider.cached_output_price,
+              cache_creation_input_price: provider.cache_creation_input_price,
               priority: provider.priority,
               weight: provider.weight,
               is_active: provider.is_active,
             });
           } catch {
-            // Best effort: continue copying other providers
+            toast.error(t('detail.copyProviderFailed', { name: provider.provider_name }));
           }
         }
       }
@@ -410,6 +429,8 @@ function ModelDetailContent() {
         return t('filters.embedding');
       case 'images':
         return t('filters.images');
+      case 'jev':
+        return t('filters.jev');
       case 'chat':
       default:
         return t('filters.chat');
@@ -440,9 +461,16 @@ function ModelDetailContent() {
 
   const status = getActiveStatus(model.is_active);
   const modelType = model.model_type ?? 'chat';
-  const supportsBilling = modelType === 'chat' || modelType === 'embedding' || modelType === 'images';
+  const supportsBilling =
+    modelType === 'chat' ||
+    modelType === 'embedding' ||
+    modelType === 'images' ||
+    modelType === 'jev';
+  // Jev models are testable too: the dialog posts to /v1/systemone.
+  const supportsModelTest = modelType === 'chat' || modelType === 'jev';
   const modelStats = modelStatsData?.find((stat) => stat.requested_model === requestedModel);
   const providerStats = providerStatsData ?? [];
+  const isPriorityStrategy = model.strategy === 'priority';
 
   return (
     <div className="space-y-6">
@@ -510,6 +538,7 @@ function ModelDetailContent() {
                     tieredPricing={model.tiered_pricing}
                     cacheBillingEnabled={model.cache_billing_enabled}
                     cachedInputPrice={model.cached_input_price}
+                    cacheCreationInputPrice={model.cache_creation_input_price}
                     cachedOutputPrice={model.cached_output_price}
                   />
                 </div>
@@ -564,18 +593,7 @@ function ModelDetailContent() {
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle>{t('detail.providerConfig')}</CardTitle>
           <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleResetCircuitBreaker}
-              disabled={cbResetting}
-              title={t('detail.circuitBreakerResetTooltip')}
-              className="text-muted-foreground hover:text-foreground"
-            >
-              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${cbResetting ? 'animate-spin' : ''}`} suppressHydrationWarning />
-              {t('detail.resetCircuitBreaker')}
-            </Button>
-            {modelType === 'chat' && (
+            {supportsModelTest && (
               <Button
                 variant="outline"
                 size="sm"
@@ -608,9 +626,7 @@ function ModelDetailContent() {
                   {supportsBilling && <TableHead>{t('detail.billing')}</TableHead>}
                   <TableHead>{t('detail.priority')}</TableHead>
                   <TableHead>{t('detail.weight')}</TableHead>
-                  <TableHead>{t('detail.rules')}</TableHead>
                   <TableHead>{t('detail.status')}</TableHead>
-                  <TableHead>{t('detail.circuitBreaker')}</TableHead>
                   <TableHead className="text-right">{t('detail.actions')}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -644,6 +660,31 @@ function ModelDetailContent() {
                   const protocol =
                     mapping.provider_protocol ??
                     providersById.get(mapping.provider_id)?.protocol;
+                  const healthFailureRate = formatRate(mapping.health_failure_rate);
+                  const healthTooltip = mapping.health_degraded
+                    ? t('detail.healthDegradedTooltip', {
+                        samples: mapping.health_sample_count ?? 0,
+                        failures: mapping.health_failure_count ?? 0,
+                        failureRate: healthFailureRate,
+                      })
+                    : undefined;
+                  const paused = isMappingPaused(mapping);
+                  const pausedMinutes = pauseRemainingMinutes(mapping);
+                  const pausedRemainingText =
+                    pausedMinutes === null
+                      ? ''
+                      : pausedMinutes < 60
+                        ? t('availability.remainingMinutes', { minutes: pausedMinutes })
+                        : (() => {
+                            const hours = Math.floor(pausedMinutes / 60);
+                            const mins = pausedMinutes % 60;
+                            return mins > 0
+                              ? t('availability.remainingHoursMinutes', {
+                                  hours,
+                                  minutes: mins,
+                                })
+                              : t('availability.remainingHours', { hours });
+                          })();
                   return (
                     <SortableTableRow key={mapping.id} id={String(mapping.id)} disabled={model.strategy !== 'priority'}>
                       {(dragListeners) => (<>
@@ -655,7 +696,7 @@ function ModelDetailContent() {
                         </TableCell>
                       )}
                       <TableCell className="font-medium">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span>{mapping.provider_name}</span>
                           {protocol ? (
                             <Badge
@@ -665,6 +706,33 @@ function ModelDetailContent() {
                             >
                               {protocolLabel(protocol, protocolConfigs)}
                             </Badge>
+                          ) : null}
+                          {mapping.health_degraded ? (
+                            <TooltipProvider delayDuration={200}>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Badge
+                                    variant="warning"
+                                    className="gap-1 whitespace-nowrap font-medium"
+                                    tabIndex={0}
+                                    aria-label={healthTooltip}
+                                  >
+                                    <TriangleAlert
+                                      className="h-3 w-3"
+                                      aria-hidden="true"
+                                      suppressHydrationWarning
+                                    />
+                                    {t('detail.healthDegraded')}
+                                    <span className="font-mono tabular-nums">
+                                      {healthFailureRate}
+                                    </span>
+                                  </Badge>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-72 text-xs leading-relaxed">
+                                  {healthTooltip}
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
                           ) : null}
                         </div>
                       </TableCell>
@@ -684,6 +752,7 @@ function ModelDetailContent() {
                             fallbackOutputPrice={model.output_price}
                             cacheBillingEnabled={mapping.cache_billing_enabled}
                             cachedInputPrice={mapping.cached_input_price}
+                            cacheCreationInputPrice={mapping.cache_creation_input_price}
                             cachedOutputPrice={mapping.cached_output_price}
                           />
                         </TableCell>
@@ -691,84 +760,93 @@ function ModelDetailContent() {
                       <TableCell>{mapping.priority}</TableCell>
                       <TableCell>{mapping.weight}</TableCell>
                       <TableCell>
-                        {mapping.provider_rules ? (
-                          <Badge variant="outline" className="text-blue-600">
-                            {t('detail.configured')}
-                          </Badge>
-                        ) : (
-                          <span className="text-muted-foreground">-</span>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <button
-                                className="cursor-pointer"
-                                disabled={statusTogglingId === mapping.id}
-                                onClick={() => handleToggleStatus(mapping)}
-                                title={t('detail.toggleStatusTooltip')}
-                              >
-                                <Badge className={`${mappingStatus.className} ${statusTogglingId === mapping.id ? 'opacity-50' : 'hover:opacity-80'}`}>
+                        {isProviderDisabledWhileMappingActive ? (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge className={mappingStatus.className}>
                                   {mappingStatus.text}
                                 </Badge>
-                              </button>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              {isProviderDisabledWhileMappingActive
-                                ? t('detail.providerDisabledTooltip')
-                                : t('detail.toggleStatusTooltip')}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                      </TableCell>
-                      <TableCell>
-                        {(() => {
-                          const cbKey = `mapping:${mapping.id}`;
-                          const cbState = cbStates[cbKey];
-                          const status = cbState?.status ?? 'CLOSED';
-                          const isOpen = status === 'OPEN';
-                          const isHalfOpen = status === 'HALF_OPEN';
-                          const isClosed = status === 'CLOSED';
-                          const isToggling = cbTogglingId === mapping.id;
-                          const badgeClass = isClosed
-                            ? 'border-transparent bg-green-500/15 text-green-700 dark:text-green-400'
-                            : isOpen
-                            ? 'border-transparent bg-red-500/15 text-red-700 dark:text-red-300'
-                            : 'border-transparent bg-amber-500/15 text-amber-700 dark:text-amber-300';
-                          const label = isClosed
-                            ? t('detail.cbClosed')
-                            : isHalfOpen
-                            ? t('detail.cbHalfOpen')
-                            : t('detail.cbOpen');
-                          const tooltip = isClosed
-                            ? t('detail.cbClosedTooltip')
-                            : t('detail.cbResetTooltip', { failures: cbState?.consecutive_failures ?? 0 });
-                          return (
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <button
-                                    className="cursor-pointer"
-                                    disabled={isToggling}
-                                    onClick={() => handleToggleMappingCb(mapping.id, status)}
-                                  >
-                                    <Badge className={`text-xs ${isToggling ? 'opacity-50' : 'hover:opacity-80'} ${badgeClass}`}>
-                                      {label}
-                                      {isOpen && cbState?.opened_seconds_ago != null && (
-                                        <span className="ml-1 opacity-70">{Math.floor(cbState.opened_seconds_ago)}s</span>
-                                      )}
-                                    </Badge>
-                                  </button>
-                                </TooltipTrigger>
-                                <TooltipContent>{tooltip}</TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                          );
-                        })()}
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {t('detail.providerDisabledTooltip')}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        ) : paused ? (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge
+                                  className="gap-1 border-transparent bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  tabIndex={0}
+                                >
+                                  <PauseCircle
+                                    className="h-3 w-3"
+                                    aria-hidden="true"
+                                    suppressHydrationWarning
+                                  />
+                                  {t('availability.pausedBadge', {
+                                    remaining: pausedRemainingText,
+                                  })}
+                                </Badge>
+                              </TooltipTrigger>
+                              <TooltipContent className="max-w-72 text-xs leading-relaxed">
+                                {t('availability.pausedStatusTooltip')}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        ) : (
+                          <Badge className={mappingStatus.className}>
+                            {mappingStatus.text}
+                          </Badge>
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
+                          {isPriorityStrategy ? (
+                            <TooltipProvider>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => handlePrioritizeMapping(mapping)}
+                                    disabled={prioritizingMappingId !== null}
+                                  >
+                                    {prioritizingMappingId === mapping.id ? (
+                                      <Loader2
+                                        className="h-4 w-4 animate-spin"
+                                        suppressHydrationWarning
+                                      />
+                                    ) : (
+                                      <ChevronsUp className="h-4 w-4" suppressHydrationWarning />
+                                    )}
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  {prioritizingMappingId === mapping.id
+                                    ? tCommon('saving')
+                                    : t('actions.prioritize')}
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                          ) : null}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => handleOpenAvailability(mapping)}
+                            title={t('availability.title')}
+                          >
+                            <PauseCircle
+                              className={
+                                mapping.is_active && isMappingPaused(mapping)
+                                  ? 'h-4 w-4 text-amber-600'
+                                  : 'h-4 w-4'
+                              }
+                              suppressHydrationWarning
+                            />
+                          </Button>
                           <Button
                             variant="ghost"
                             size="icon"
@@ -859,7 +937,7 @@ function ModelDetailContent() {
         open={formOpen}
         onOpenChange={setFormOpen}
         requestedModel={requestedModel}
-        providers={providersData?.items || []}
+        providers={providerNames}
         defaultPrices={{ input_price: model.input_price ?? null, output_price: model.output_price ?? null }}
         mapping={editingMapping}
         modelType={modelType}
@@ -867,7 +945,7 @@ function ModelDetailContent() {
         loading={createMutation.isPending || updateMutation.isPending}
       />
 
-      {modelType === 'chat' && (
+      {supportsModelTest && (
         <ModelTestDialog
           open={testDialogOpen}
           onOpenChange={setTestDialogOpen}
@@ -879,6 +957,14 @@ function ModelDetailContent() {
         open={matchDialogOpen}
         onOpenChange={setMatchDialogOpen}
         requestedModel={requestedModel}
+      />
+
+      <ProviderAvailabilityDialog
+        open={availabilityDialogOpen}
+        onOpenChange={setAvailabilityDialogOpen}
+        mapping={availabilityMapping}
+        onSubmit={handleAvailabilitySubmit}
+        loading={updateMutation.isPending}
       />
 
       <ConfirmDialog

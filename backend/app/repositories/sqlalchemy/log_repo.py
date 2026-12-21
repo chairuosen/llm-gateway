@@ -4,12 +4,14 @@ Log Repository SQLAlchemy Implementation
 Provides concrete database operation implementation for request logs.
 """
 
+import logging
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Optional
 
-from sqlalchemy import Integer, and_, case, cast, delete, func, not_, or_, select
+from sqlalchemy import Integer, and_, case, cast, delete, func, not_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
+from sqlalchemy.exc import StatementError
+from sqlalchemy.orm import aliased, joinedload
 
 from app.common.time import ensure_utc, to_utc_naive, utc_now
 from app.db.models import RequestLog as RequestLogORM
@@ -22,6 +24,7 @@ from app.domain.log import (
     LogCostStatsResponse,
     LogCostSummary,
     LogCostTrendPoint,
+    ModelCallStats,
     ModelProviderStats,
     ModelStats,
     RequestLogCreate,
@@ -31,6 +34,9 @@ from app.domain.log import (
 )
 from app.repositories.log_repo import LogRepository
 
+_MISSING_COMPLETION = "The gateway did not record how the request ended"
+logger = logging.getLogger(__name__)
+
 
 # Columns selected for list/summary queries (excludes large JSON/Text fields)
 _SUMMARY_COLUMNS = [
@@ -38,7 +44,10 @@ _SUMMARY_COLUMNS = [
     RequestLogORM.request_time,
     RequestLogORM.api_key_id,
     RequestLogORM.api_key_name,
+    RequestLogORM.user_id,
+    *([RequestLogORM.commercial_user_id] if hasattr(RequestLogORM, "commercial_user_id") else []),
     RequestLogORM.requested_model,
+    RequestLogORM.resolved_model,
     RequestLogORM.target_model,
     RequestLogORM.provider_id,
     RequestLogORM.provider_name,
@@ -46,20 +55,17 @@ _SUMMARY_COLUMNS = [
     RequestLogORM.matched_provider_count,
     RequestLogORM.first_byte_delay_ms,
     RequestLogORM.total_time_ms,
-    RequestLogORM.input_tokens,
-    RequestLogORM.output_tokens,
     RequestLogORM.cache_read_tokens,
     RequestLogORM.cache_creation_tokens,
+    RequestLogORM.input_tokens,
+    RequestLogORM.output_tokens,
     RequestLogORM.total_cost,
     RequestLogORM.input_cost,
     RequestLogORM.output_cost,
-    RequestLogORM.cached_input_cost,
-    RequestLogORM.cached_output_cost,
-    RequestLogORM.cache_creation_cost,
     RequestLogORM.response_status,
     RequestLogORM.trace_id,
     RequestLogORM.is_stream,
-    RequestLogORM.status,
+    RequestLogORM.is_completed,
 ]
 
 
@@ -88,18 +94,39 @@ class SQLAlchemyLogRepository(LogRepository):
         """Convert ORM entity to domain model (with detail data from relationship or fallback)"""
         request_time = ensure_utc(entity.request_time)
         detail = entity.detail
+        detail_available = detail is not None or any(
+            value is not None
+            for value in (
+                entity.request_headers,
+                entity.response_headers,
+                entity.request_body,
+                entity.response_body,
+                entity.usage_details,
+                entity.error_info,
+                entity.converted_request_body,
+                entity.upstream_response_body,
+            )
+        )
         return RequestLogModel(
             id=entity.id,
             request_time=request_time,
             api_key_id=entity.api_key_id,
             api_key_name=entity.api_key_name,
+            user_id=entity.user_id,
+            commercial_user_id=getattr(entity, "commercial_user_id", None),
             requested_model=entity.requested_model,
+            resolved_model=entity.resolved_model,
             target_model=entity.target_model,
             provider_id=entity.provider_id,
             provider_name=entity.provider_name,
             retry_count=entity.retry_count,
             first_byte_delay_ms=entity.first_byte_delay_ms,
             total_time_ms=entity.total_time_ms,
+            cached_input_cost=entity.cached_input_cost,
+            cached_output_cost=entity.cached_output_cost,
+            cache_creation_cost=entity.cache_creation_cost,
+            cache_read_tokens=entity.cache_read_tokens,
+            cache_creation_tokens=entity.cache_creation_tokens,
             input_tokens=entity.input_tokens,
             output_tokens=entity.output_tokens,
             total_cost=float(entity.total_cost)
@@ -119,18 +146,20 @@ class SQLAlchemyLogRepository(LogRepository):
             response_status=entity.response_status,
             response_body=detail.response_body if detail else entity.response_body,
             usage_details=detail.usage_details if detail else entity.usage_details,
-            error_info=detail.error_info if detail else entity.error_info,
+            error_info=(detail.error_info if detail else None) or entity.error_info,
             matched_provider_count=entity.matched_provider_count,
             trace_id=entity.trace_id,
             is_stream=entity.is_stream,
+            is_completed=entity.is_completed,
             request_protocol=entity.request_protocol,
             supplier_protocol=entity.supplier_protocol,
             converted_request_body=detail.converted_request_body if detail else entity.converted_request_body,
             upstream_response_body=detail.upstream_response_body if detail else entity.upstream_response_body,
             request_path=entity.request_path,
+            request_url=entity.request_url,
             request_method=entity.request_method,
             upstream_url=entity.upstream_url,
-            status=entity.status,
+            detail_available=detail_available,
         )
 
     def _row_to_summary(self, row) -> RequestLogSummary:
@@ -140,7 +169,10 @@ class SQLAlchemyLogRepository(LogRepository):
             request_time=ensure_utc(row["request_time"]),
             api_key_id=row["api_key_id"],
             api_key_name=row["api_key_name"],
+            user_id=row["user_id"],
+            commercial_user_id=row.get("commercial_user_id"),
             requested_model=row["requested_model"],
+            resolved_model=row["resolved_model"],
             target_model=row["target_model"],
             provider_id=row["provider_id"],
             provider_name=row["provider_name"],
@@ -148,20 +180,17 @@ class SQLAlchemyLogRepository(LogRepository):
             matched_provider_count=row["matched_provider_count"],
             first_byte_delay_ms=row["first_byte_delay_ms"],
             total_time_ms=row["total_time_ms"],
-            input_tokens=row["input_tokens"],
-            output_tokens=row["output_tokens"],
             cache_read_tokens=row["cache_read_tokens"],
             cache_creation_tokens=row["cache_creation_tokens"],
+            input_tokens=row["input_tokens"],
+            output_tokens=row["output_tokens"],
             total_cost=float(row["total_cost"]) if row["total_cost"] is not None else None,
             input_cost=float(row["input_cost"]) if row["input_cost"] is not None else None,
             output_cost=float(row["output_cost"]) if row["output_cost"] is not None else None,
-            cached_input_cost=float(row["cached_input_cost"]) if row["cached_input_cost"] is not None else None,
-            cached_output_cost=float(row["cached_output_cost"]) if row["cached_output_cost"] is not None else None,
-            cache_creation_cost=float(row["cache_creation_cost"]) if row["cache_creation_cost"] is not None else None,
             response_status=row["response_status"],
             trace_id=row["trace_id"],
             is_stream=row["is_stream"],
-            status=row["status"],
+            is_completed=row["is_completed"],
         )
 
     async def create(self, data: RequestLogCreate) -> RequestLogModel:
@@ -169,9 +198,13 @@ class SQLAlchemyLogRepository(LogRepository):
         # Main table: scalar/summary fields only, large fields set to NULL
         entity = RequestLogORM(
             request_time=to_utc_naive(data.request_time),
+            completion_deadline=to_utc_naive(data.completion_deadline),
             api_key_id=data.api_key_id,
             api_key_name=data.api_key_name,
+            user_id=data.user_id,
+            **({"commercial_user_id": data.commercial_user_id} if hasattr(RequestLogORM, "commercial_user_id") else {}),
             requested_model=data.requested_model,
+            resolved_model=data.resolved_model,
             target_model=data.target_model,
             provider_id=data.provider_id,
             provider_name=data.provider_name,
@@ -179,26 +212,24 @@ class SQLAlchemyLogRepository(LogRepository):
             matched_provider_count=data.matched_provider_count,
             first_byte_delay_ms=data.first_byte_delay_ms,
             total_time_ms=data.total_time_ms,
-            input_tokens=data.input_tokens,
-            output_tokens=data.output_tokens,
             cache_read_tokens=data.cache_read_tokens,
             cache_creation_tokens=data.cache_creation_tokens,
+            input_tokens=data.input_tokens,
+            output_tokens=data.output_tokens,
             total_cost=data.total_cost,
             input_cost=data.input_cost,
             output_cost=data.output_cost,
-            cached_input_cost=data.cached_input_cost,
-            cached_output_cost=data.cached_output_cost,
-            cache_creation_cost=data.cache_creation_cost,
             price_source=data.price_source,
             response_status=data.response_status,
             trace_id=data.trace_id,
             is_stream=data.is_stream,
+            is_completed=data.is_completed,
             request_protocol=data.request_protocol,
             supplier_protocol=data.supplier_protocol,
             request_path=data.request_path,
+            request_url=data.request_url,
             request_method=data.request_method,
             upstream_url=data.upstream_url,
-            status=data.status,
             # Large fields NULL on main table (stored in detail table)
             request_headers=None,
             response_headers=None,
@@ -236,17 +267,23 @@ class SQLAlchemyLogRepository(LogRepository):
             request_time=request_time,
             api_key_id=entity.api_key_id,
             api_key_name=entity.api_key_name,
+            user_id=entity.user_id,
+            commercial_user_id=getattr(entity, "commercial_user_id", None),
             requested_model=entity.requested_model,
+            resolved_model=entity.resolved_model,
             target_model=entity.target_model,
             provider_id=entity.provider_id,
             provider_name=entity.provider_name,
             retry_count=entity.retry_count,
             first_byte_delay_ms=entity.first_byte_delay_ms,
             total_time_ms=entity.total_time_ms,
-            input_tokens=entity.input_tokens,
-            output_tokens=entity.output_tokens,
+            cached_input_cost=entity.cached_input_cost,
+            cached_output_cost=entity.cached_output_cost,
+            cache_creation_cost=entity.cache_creation_cost,
             cache_read_tokens=entity.cache_read_tokens,
             cache_creation_tokens=entity.cache_creation_tokens,
+            input_tokens=entity.input_tokens,
+            output_tokens=entity.output_tokens,
             total_cost=float(entity.total_cost) if entity.total_cost is not None else None,
             input_cost=float(entity.input_cost) if entity.input_cost is not None else None,
             output_cost=float(entity.output_cost) if entity.output_cost is not None else None,
@@ -261,115 +298,222 @@ class SQLAlchemyLogRepository(LogRepository):
             matched_provider_count=entity.matched_provider_count,
             trace_id=entity.trace_id,
             is_stream=entity.is_stream,
+            is_completed=entity.is_completed,
             request_protocol=entity.request_protocol,
             supplier_protocol=entity.supplier_protocol,
             converted_request_body=data.converted_request_body,
             upstream_response_body=data.upstream_response_body,
             request_path=entity.request_path,
+            request_url=entity.request_url,
             request_method=entity.request_method,
             upstream_url=entity.upstream_url,
-            status=entity.status,
+            detail_available=True,
         )
 
-    async def create_pending(
-        self,
-        trace_id: str,
-        request_time: datetime,
-        api_key_id: Optional[int],
-        api_key_name: Optional[str],
-        requested_model: Optional[str],
-        is_stream: bool,
-        request_path: Optional[str],
-        request_method: Optional[str],
-        sanitized_body: Optional[dict[str, Any]],
-        provider_id: Optional[int] = None,
-        provider_name: Optional[str] = None,
-        target_model: Optional[str] = None,
-        matched_provider_count: Optional[int] = None,
-    ) -> int:
-        """Create a minimal 'in_progress' log record at request start."""
+    async def mark_provider(
+        self, log_id: int, provider_id: int, name: str, target: str, count: int
+    ) -> None:
+        await self.session.execute(
+            update(RequestLogORM)
+            .where(RequestLogORM.id == log_id, RequestLogORM.is_completed.is_(False))
+            .values(provider_id=provider_id, provider_name=name, target_model=target,
+                    matched_provider_count=count)
+        )
+        await self.session.commit()
+
+    async def create_initial(self, data: RequestLogCreate) -> int:
+        """Create a minimal log entry immediately when a request is received.
+        Returns the new log ID for later update."""
         entity = RequestLogORM(
-            request_time=to_utc_naive(request_time),
-            api_key_id=api_key_id,
-            api_key_name=api_key_name,
-            requested_model=requested_model,
-            is_stream=is_stream,
-            request_path=request_path,
-            request_method=request_method,
-            trace_id=trace_id,
-            status="in_progress",
-            provider_id=provider_id,
-            provider_name=provider_name,
-            target_model=target_model,
-            matched_provider_count=matched_provider_count,
+            request_time=to_utc_naive(data.request_time),
+            completion_deadline=to_utc_naive(data.completion_deadline),
+            api_key_id=data.api_key_id,
+            api_key_name=data.api_key_name,
+            user_id=data.user_id,
+            **({"commercial_user_id": data.commercial_user_id} if hasattr(RequestLogORM, "commercial_user_id") else {}),
+            requested_model=data.requested_model,
+            resolved_model=data.resolved_model,
+            target_model=data.target_model,
+            trace_id=data.trace_id,
+            is_stream=data.is_stream,
+            is_completed=False,
+            request_protocol=data.request_protocol,
+            request_path=data.request_path,
+            request_url=data.request_url,
+            request_method=data.request_method,
+            # All other fields remain NULL until update
         )
         self.session.add(entity)
         await self.session.flush()
-        # Detail row with request body so detail page can show it while in_progress
-        detail = RequestLogDetailORM(
-            log_id=entity.id,
-            request_body=sanitized_body,
-        )
-        self.session.add(detail)
+        log_id = entity.id
         await self.session.commit()
-        return entity.id
+        return log_id
 
-    async def update_final(self, log_id: int, data: RequestLogCreate) -> None:
-        """Finalize an in_progress log record with full data."""
+    async def update(self, log_id: int, data: RequestLogCreate) -> RequestLogModel:
+        """Complete an in-progress log without overwriting a concurrent cancel."""
+        from sqlalchemy import update as sa_update
+
+        from app.common.errors import NotFoundError
+
+        stmt = (
+            sa_update(RequestLogORM)
+            .where(
+                RequestLogORM.id == log_id,
+                or_(
+                    RequestLogORM.is_completed.is_(False),
+                    and_(
+                        RequestLogORM.completion_deadline.isnot(None),
+                        RequestLogORM.response_status.is_(None),
+                        RequestLogORM.error_info == _MISSING_COMPLETION,
+                    ),
+                ),
+            )
+            .values(
+                provider_id=data.provider_id,
+                provider_name=data.provider_name,
+                retry_count=data.retry_count,
+                matched_provider_count=data.matched_provider_count,
+                first_byte_delay_ms=data.first_byte_delay_ms,
+                total_time_ms=data.total_time_ms,
+                cache_read_tokens=data.cache_read_tokens,
+                cache_creation_tokens=data.cache_creation_tokens,
+                input_tokens=data.input_tokens,
+                output_tokens=data.output_tokens,
+                total_cost=data.total_cost,
+                input_cost=data.input_cost,
+                output_cost=data.output_cost,
+                cached_input_cost=data.cached_input_cost,
+                cached_output_cost=data.cached_output_cost,
+                price_source=data.price_source,
+                response_status=data.response_status,
+                is_completed=True,
+                error_info=None,
+                resolved_model=data.resolved_model,
+                target_model=data.target_model,
+                supplier_protocol=data.supplier_protocol,
+                upstream_url=data.upstream_url,
+            )
+        )
+        update_result = await self.session.execute(stmt)
+
+        if update_result.rowcount == 0:
+            # A cancellation or another completion won the compare-and-set.
+            # Never overwrite its status/detail payload.
+            await self.session.rollback()
+            existing = await self.get_by_id(log_id)
+            if existing is None:
+                raise NotFoundError(
+                    message=f"Request log with id {log_id} not found",
+                    code="log_not_found",
+                )
+            return existing
+
+        # Upsert detail row
+        detail = RequestLogDetailORM(
+            log_id=log_id,
+            request_body=data.request_body,
+            response_body=data.response_body,
+            request_headers=data.request_headers,
+            response_headers=data.response_headers,
+            converted_request_body=data.converted_request_body,
+            upstream_response_body=data.upstream_response_body,
+            usage_details=data.usage_details,
+            error_info=data.error_info,
+        )
+        try:
+            await self.session.merge(detail)
+            await self.session.commit()
+        except StatementError:
+            # A detail failure must not undo a known completion. Re-run the
+            # guarded update after rollback so cancellation can still win.
+            logger.warning("Could not save completion details for log %s", log_id)
+            await self.session.rollback()
+            await self.session.execute(stmt.values(error_info=data.error_info))
+            await self.session.commit()
+
+        # Re-fetch with joined detail
         result = await self.session.execute(
-            select(RequestLogORM).where(RequestLogORM.id == log_id)
+            select(RequestLogORM)
+            .options(joinedload(RequestLogORM.detail))
+            .where(RequestLogORM.id == log_id)
         )
-        entity = result.scalar_one_or_none()
-        if not entity:
-            # Fallback: record was lost — create fresh
-            await self.create(data)
-            return
-        # Update scalar fields
-        entity.request_time = to_utc_naive(data.request_time)
-        entity.api_key_id = data.api_key_id
-        entity.api_key_name = data.api_key_name
-        entity.requested_model = data.requested_model
-        entity.target_model = data.target_model
-        entity.provider_id = data.provider_id
-        entity.provider_name = data.provider_name
-        entity.retry_count = data.retry_count
-        entity.matched_provider_count = data.matched_provider_count
-        entity.first_byte_delay_ms = data.first_byte_delay_ms
-        entity.total_time_ms = data.total_time_ms
-        entity.input_tokens = data.input_tokens
-        entity.output_tokens = data.output_tokens
-        entity.cache_read_tokens = data.cache_read_tokens
-        entity.cache_creation_tokens = data.cache_creation_tokens
-        entity.total_cost = data.total_cost
-        entity.input_cost = data.input_cost
-        entity.output_cost = data.output_cost
-        entity.cached_input_cost = data.cached_input_cost
-        entity.cached_output_cost = data.cached_output_cost
-        entity.cache_creation_cost = data.cache_creation_cost
-        entity.price_source = data.price_source
-        entity.response_status = data.response_status
-        entity.is_stream = data.is_stream
-        entity.request_protocol = data.request_protocol
-        entity.supplier_protocol = data.supplier_protocol
-        entity.request_path = data.request_path
-        entity.request_method = data.request_method
-        entity.upstream_url = data.upstream_url
-        entity.status = "completed"
-        # Update detail row
-        detail_result = await self.session.execute(
-            select(RequestLogDetailORM).where(RequestLogDetailORM.log_id == log_id)
+        entity = result.unique().scalar_one()
+        return self._to_domain(entity)
+
+    async def expire_overdue(self, cutoff: datetime, limit: int = 500) -> int:
+        """Stop timing rows past their own deadlines while allowing a late real result."""
+        overdue = (
+            RequestLogORM.is_completed.is_(False),
+            RequestLogORM.completion_deadline <= to_utc_naive(cutoff),
         )
-        detail = detail_result.scalar_one_or_none()
-        if detail:
-            detail.request_body = data.request_body
-            detail.response_body = data.response_body
-            detail.request_headers = data.request_headers
-            detail.response_headers = data.response_headers
-            detail.converted_request_body = data.converted_request_body
-            detail.upstream_response_body = data.upstream_response_body
-            detail.usage_details = data.usage_details
-            detail.error_info = data.error_info
+        batch = (
+            select(RequestLogORM.id)
+            .where(*overdue)
+            .order_by(RequestLogORM.completion_deadline, RequestLogORM.id)
+            .limit(limit)
+        )
+        result = await self.session.execute(
+            update(RequestLogORM)
+            .where(*overdue, RequestLogORM.id.in_(batch))
+            .values(is_completed=True, error_info=_MISSING_COMPLETION)
+            .execution_options(synchronize_session=False)
+        )
         await self.session.commit()
+        return result.rowcount
+
+    async def cancel(self, log_id: int, error_info: str = "Request cancelled by admin") -> None:
+        """Atomically mark an in-progress log as cancelled."""
+        from sqlalchemy import update as sa_update
+
+        from app.common.errors import NotFoundError
+
+        stmt = (
+            sa_update(RequestLogORM)
+            .where(
+                RequestLogORM.id == log_id,
+                RequestLogORM.is_completed.is_(False),
+            )
+            .values(
+                is_completed=True,
+                response_status=499,  # Client Closed Request
+            )
+        )
+        result = await self.session.execute(stmt)
+
+        if result.rowcount == 0:
+            await self.session.rollback()
+            raise NotFoundError(
+                message=f"No in-progress request found with id {log_id}",
+                code="log_not_found_or_completed",
+            )
+
+        # Only the transaction that won the state transition may write details.
+        error_detail = RequestLogDetailORM(
+            log_id=log_id,
+            error_info=error_info,
+        )
+        await self.session.merge(error_detail)
+        await self.session.commit()
+
+    async def cleanup_old_log_details(self, days_to_keep: int) -> int:
+        """
+        Delete detail rows older than specified days while keeping summary logs.
+
+        Args:
+            days_to_keep: Number of days to keep detail rows
+
+        Returns:
+            int: Number of deleted detail rows
+        """
+        cutoff_time = to_utc_naive(utc_now() - timedelta(days=days_to_keep))
+        if cutoff_time is None:
+            return 0
+
+        subquery = select(RequestLogORM.id).where(RequestLogORM.request_time < cutoff_time)
+        stmt = delete(RequestLogDetailORM).where(RequestLogDetailORM.log_id.in_(subquery))
+        result = await self.session.execute(stmt)
+        await self.session.commit()
+        return result.rowcount or 0
 
     async def get_by_id(self, id: int) -> Optional[RequestLogModel]:
         """Get log by ID with full detail"""
@@ -381,18 +525,68 @@ class SQLAlchemyLogRepository(LogRepository):
         entity = result.unique().scalar_one_or_none()
         return self._to_domain(entity) if entity else None
 
+    async def get_by_trace_id(self, trace_id: str) -> Optional[RequestLogModel]:
+        """Get the latest log by trace ID with full detail."""
+        result = await self.session.execute(
+            select(RequestLogORM)
+            .options(joinedload(RequestLogORM.detail))
+            .where(RequestLogORM.trace_id == trace_id)
+            .order_by(RequestLogORM.id.desc())
+            .limit(1)
+        )
+        entity = result.unique().scalars().first()
+        return self._to_domain(entity) if entity else None
+
+    async def find_latest_retry_candidate(
+        self,
+        *,
+        min_id: int,
+        api_key_id: int,
+        request_path: str,
+    ) -> Optional[RequestLogModel]:
+        """Find the latest log created by a retried request."""
+        result = await self.session.execute(
+            select(RequestLogORM)
+            .options(joinedload(RequestLogORM.detail))
+            .where(
+                RequestLogORM.id > min_id,
+                RequestLogORM.api_key_id == api_key_id,
+                RequestLogORM.request_path == request_path,
+            )
+            .order_by(RequestLogORM.id.desc())
+            .limit(1)
+        )
+        entity = result.unique().scalar_one_or_none()
+        return self._to_domain(entity) if entity else None
+
     async def query(self, query: RequestLogQuery) -> tuple[list[RequestLogSummary], int]:
         """
         Query log list (summary view, no large fields)
 
         Supports multi-condition filtering, pagination, and sorting.
         """
-        # Build base query with only summary columns
+        # A trace represents one client request. The first row is the root row
+        # created when the request arrives and later updated with the final result;
+        # subsequent rows are failed provider attempts.
+        earlier_log = aliased(RequestLogORM)
+        is_trace_root = or_(
+            RequestLogORM.trace_id.is_(None),
+            RequestLogORM.trace_id == "",
+            ~select(earlier_log.id)
+            .where(
+                earlier_log.trace_id == RequestLogORM.trace_id,
+                earlier_log.id < RequestLogORM.id,
+            )
+            .correlate(RequestLogORM)
+            .exists(),
+        )
+        # Build base query with only summary columns. Pagination is deliberately
+        # applied to roots before retry attempt rows are loaded.
         stmt = select(*_SUMMARY_COLUMNS)
         count_stmt = select(func.count()).select_from(RequestLogORM)
 
         # Build filter conditions list
-        conditions = []
+        conditions = [is_trace_root]
 
         # Time range filter
         if query.start_time:
@@ -461,6 +655,14 @@ class SQLAlchemyLogRepository(LogRepository):
             conditions.append(
                 RequestLogORM.api_key_name.ilike(f"%{query.api_key_name}%")
             )
+        if query.commercial_user_id and hasattr(RequestLogORM, "commercial_user_id"):
+            conditions.append(RequestLogORM.commercial_user_id == query.commercial_user_id)
+        if query.user_id:
+            conditions.append(RequestLogORM.user_id.ilike(f"%{query.user_id}%"))
+
+        # Is Completed filter
+        if query.is_completed is not None:
+            conditions.append(RequestLogORM.is_completed == query.is_completed)
 
         # Retry count filter
         if query.retry_count_min is not None:
@@ -481,20 +683,43 @@ class SQLAlchemyLogRepository(LogRepository):
             conditions.append(RequestLogORM.total_time_ms <= query.total_time_max)
 
         # Apply filter conditions
-        if conditions:
-            stmt = stmt.where(and_(*conditions))
-            count_stmt = count_stmt.where(and_(*conditions))
+        stmt = stmt.where(and_(*conditions))
+        count_stmt = count_stmt.where(and_(*conditions))
 
         # Get total count
         total_result = await self.session.execute(count_stmt)
         total = total_result.scalar() or 0
 
         # Sorting
+        # Always surface in-progress requests (is_completed == False) before
+        # completed ones so long-running requests are not buried on later pages
+        # under a large volume, regardless of the user-selected sort. Booleans
+        # order False < True, so is_completed ASC places in-progress rows first.
+        #
+        # Within the in-progress group we force oldest-first (request_time ASC)
+        # so the longest-running requests stay at the very top of page 1 and can
+        # be found and cancelled even when in-progress rows span multiple pages.
+        # The user's chosen sort only governs the completed group.
         sort_column = getattr(RequestLogORM, query.sort_by, RequestLogORM.request_time)
+        # NULL for in-progress rows keeps them ahead of (and unaffected by) the
+        # user's sort; completed rows fall back to their request_time.
+        in_progress_order = case(
+            (RequestLogORM.is_completed.is_(False), RequestLogORM.request_time)
+        )
         if query.sort_order == "asc":
-            stmt = stmt.order_by(sort_column.asc())
+            stmt = stmt.order_by(
+                RequestLogORM.is_completed.asc(),
+                in_progress_order.asc().nulls_last(),
+                sort_column.asc(),
+                RequestLogORM.id.asc(),
+            )
         else:
-            stmt = stmt.order_by(sort_column.desc())
+            stmt = stmt.order_by(
+                RequestLogORM.is_completed.asc(),
+                in_progress_order.asc().nulls_last(),
+                sort_column.desc(),
+                RequestLogORM.id.desc(),
+            )
 
         # Pagination
         stmt = stmt.offset((query.page - 1) * query.page_size).limit(query.page_size)
@@ -502,8 +727,33 @@ class SQLAlchemyLogRepository(LogRepository):
         # Execute query
         result = await self.session.execute(stmt)
         rows = result.mappings().all()
+        summaries = [self._row_to_summary(r) for r in rows]
 
-        return [self._row_to_summary(r) for r in rows], total
+        trace_roots = {
+            summary.trace_id: summary
+            for summary in summaries
+            if summary.trace_id
+        }
+        if trace_roots:
+            attempts_stmt = (
+                select(*_SUMMARY_COLUMNS)
+                .where(
+                    RequestLogORM.trace_id.in_(list(trace_roots)),
+                    RequestLogORM.id.notin_([summary.id for summary in trace_roots.values()]),
+                )
+                .order_by(RequestLogORM.id.asc())
+            )
+            attempt_result = await self.session.execute(attempts_stmt)
+            for row in attempt_result.mappings().all():
+                attempt = self._row_to_summary(row)
+                root = trace_roots.get(attempt.trace_id)
+                if root is not None:
+                    root.retry_attempts.append(attempt)
+
+            for root in trace_roots.values():
+                root.retry_attempt_count = len(root.retry_attempts)
+
+        return summaries, total
 
     async def cleanup_old_logs(self, days_to_keep: int) -> int:
         """
@@ -546,31 +796,70 @@ class SQLAlchemyLogRepository(LogRepository):
         return result.rowcount
 
     async def get_cost_stats(self, query: LogCostStatsQuery) -> LogCostStatsResponse:
-        conditions = []
+        # In-progress rows have no final status, usage, or cost. Counting them
+        # here would incorrectly classify them as successful requests.
+        # A trace can also contain failed retry-attempt rows. Dashboard stats
+        # count one client call per trace, so only the earliest (root) row is
+        # included.
+        earlier_log = aliased(RequestLogORM)
+        is_trace_root = or_(
+            RequestLogORM.trace_id.is_(None),
+            RequestLogORM.trace_id == "",
+            ~select(earlier_log.id)
+            .where(
+                earlier_log.trace_id == RequestLogORM.trace_id,
+                earlier_log.id < RequestLogORM.id,
+            )
+            .correlate(RequestLogORM)
+            .exists(),
+        )
+        later_log = aliased(RequestLogORM)
+        has_later_trace_row = and_(
+            RequestLogORM.trace_id.isnot(None),
+            RequestLogORM.trace_id != "",
+            select(later_log.id)
+            .where(
+                later_log.trace_id == RequestLogORM.trace_id,
+                later_log.id > RequestLogORM.id,
+            )
+            .correlate(RequestLogORM)
+            .exists(),
+        )
+        base_conditions = [RequestLogORM.is_completed.is_(True)]
         tz_offset_minutes = int(query.tz_offset_minutes or 0)
 
         if query.start_time:
-            conditions.append(
+            base_conditions.append(
                 RequestLogORM.request_time >= to_utc_naive(query.start_time)
             )
         if query.end_time:
-            conditions.append(
+            base_conditions.append(
                 RequestLogORM.request_time <= to_utc_naive(query.end_time)
             )
         if query.provider_id:
-            conditions.append(RequestLogORM.provider_id == query.provider_id)
+            base_conditions.append(RequestLogORM.provider_id == query.provider_id)
         if query.api_key_id:
-            conditions.append(RequestLogORM.api_key_id == query.api_key_id)
+            base_conditions.append(RequestLogORM.api_key_id == query.api_key_id)
         if query.api_key_name:
-            conditions.append(
+            base_conditions.append(
                 RequestLogORM.api_key_name.ilike(f"%{query.api_key_name}%")
             )
+        if query.commercial_user_id and hasattr(RequestLogORM, "commercial_user_id"):
+            base_conditions.append(RequestLogORM.commercial_user_id == query.commercial_user_id)
+        if query.user_id:
+            base_conditions.append(RequestLogORM.user_id.ilike(f"%{query.user_id}%"))
         if query.requested_model:
-            conditions.append(
+            base_conditions.append(
                 RequestLogORM.requested_model.ilike(f"%{query.requested_model}%")
             )
 
-        where_clause = and_(*conditions) if conditions else None
+        # Summary, trends, costs, and token usage describe client requests and
+        # therefore use one root row per trace.
+        root_where_clause = and_(*base_conditions, is_trace_root)
+        # Per-provider/model health describes actual upstream attempts. It must
+        # include failed retry rows; otherwise a later successful fallback hides
+        # the original model's 4xx/5xx failures.
+        attempt_where_clause = and_(*base_conditions)
 
         sum_total = func.coalesce(func.sum(RequestLogORM.total_cost), 0)
         sum_input = func.coalesce(func.sum(RequestLogORM.input_cost), 0)
@@ -578,23 +867,47 @@ class SQLAlchemyLogRepository(LogRepository):
         sum_in_tokens = func.coalesce(func.sum(RequestLogORM.input_tokens), 0)
         sum_out_tokens = func.coalesce(func.sum(RequestLogORM.output_tokens), 0)
 
-        error_condition = RequestLogORM.response_status >= 400
-        sum_error = func.coalesce(func.sum(case((error_condition, 1), else_=0)), 0)
+        success_condition = and_(
+            RequestLogORM.response_status >= 200,
+            RequestLogORM.response_status < 400,
+        )
+        sum_success = func.coalesce(
+            func.sum(case((success_condition, 1), else_=0)), 0
+        )
+        sum_failure = func.coalesce(
+            func.sum(case((success_condition, 0), else_=1)), 0
+        )
+        is_upstream_attempt = or_(
+            # Failed retry rows represent each actual unsuccessful upstream call.
+            ~is_trace_root,
+            # Successful attempts are stored only on the root row.
+            success_condition,
+            # Keep standalone failures that have no retry-attempt detail rows,
+            # such as model resolution or forwarding setup failures.
+            ~has_later_trace_row,
+        )
 
         summary_stmt = select(
             func.count().label("request_count"),
+            sum_success.label("success_count"),
+            sum_failure.label("failure_count"),
             sum_total.label("total_cost"),
             sum_input.label("input_cost"),
             sum_output.label("output_cost"),
             sum_in_tokens.label("input_tokens"),
             sum_out_tokens.label("output_tokens"),
         )
-        if where_clause is not None:
-            summary_stmt = summary_stmt.where(where_clause)
+        summary_stmt = summary_stmt.where(root_where_clause)
 
         summary_row = (await self.session.execute(summary_stmt)).mappings().one()
+        request_count = int(summary_row["request_count"] or 0)
+        success_count = int(summary_row["success_count"] or 0)
+        failure_count = int(summary_row["failure_count"] or 0)
         summary = LogCostSummary(
-            request_count=int(summary_row["request_count"] or 0),
+            request_count=request_count,
+            success_count=success_count,
+            failure_count=failure_count,
+            success_rate=success_count / request_count if request_count > 0 else 0.0,
             total_cost=float(summary_row["total_cost"] or 0),
             input_cost=float(summary_row["input_cost"] or 0),
             output_cost=float(summary_row["output_cost"] or 0),
@@ -683,13 +996,13 @@ class SQLAlchemyLogRepository(LogRepository):
                 sum_output.label("output_cost"),
                 sum_in_tokens.label("input_tokens"),
                 sum_out_tokens.label("output_tokens"),
-                sum_error.label("error_count"),
+                sum_failure.label("error_count"),
+                sum_success.label("success_count"),
             )
             .group_by(bucket_start_utc_expr)
             .order_by(bucket_start_utc_expr)
         )
-        if where_clause is not None:
-            trend_stmt = trend_stmt.where(where_clause)
+        trend_stmt = trend_stmt.where(root_where_clause)
         trend_rows = (await self.session.execute(trend_stmt)).mappings().all()
         trend = [
             LogCostTrendPoint(
@@ -705,10 +1018,7 @@ class SQLAlchemyLogRepository(LogRepository):
                 input_tokens=int(r["input_tokens"] or 0),
                 output_tokens=int(r["output_tokens"] or 0),
                 error_count=int(r["error_count"] or 0),
-                success_count=max(
-                    0,
-                    int(r["request_count"] or 0) - int(r["error_count"] or 0),
-                ),
+                success_count=int(r["success_count"] or 0),
             )
             for r in trend_rows
         ]
@@ -732,8 +1042,7 @@ class SQLAlchemyLogRepository(LogRepository):
             .order_by(sum_total.desc())
             .limit(50)
         )
-        if where_clause is not None:
-            by_model_stmt = by_model_stmt.where(where_clause)
+        by_model_stmt = by_model_stmt.where(root_where_clause)
         model_rows = (await self.session.execute(by_model_stmt)).mappings().all()
         by_model = [
             LogCostByModel(
@@ -759,8 +1068,7 @@ class SQLAlchemyLogRepository(LogRepository):
             .order_by((sum_in_tokens + sum_out_tokens).desc())
             .limit(50)
         )
-        if where_clause is not None:
-            by_model_tokens_stmt = by_model_tokens_stmt.where(where_clause)
+        by_model_tokens_stmt = by_model_tokens_stmt.where(root_where_clause)
         model_tokens_rows = (
             (await self.session.execute(by_model_tokens_stmt)).mappings().all()
         )
@@ -775,11 +1083,72 @@ class SQLAlchemyLogRepository(LogRepository):
             for r in model_tokens_rows
         ]
 
+        provider_name_expr = func.coalesce(RequestLogORM.provider_name, "-")
+        model_name_expr = func.coalesce(
+            RequestLogORM.target_model,
+            RequestLogORM.requested_model,
+            "-",
+        )
+        stream_ttfb = case(
+            (
+                and_(
+                    RequestLogORM.is_stream.is_(True),
+                    RequestLogORM.first_byte_delay_ms.isnot(None),
+                ),
+                RequestLogORM.first_byte_delay_ms,
+            )
+        )
+        model_call_stmt = (
+            select(
+                provider_name_expr.label("provider_name"),
+                model_name_expr.label("model_name"),
+                func.count().label("request_count"),
+                sum_success.label("success_count"),
+                sum_failure.label("failure_count"),
+                func.avg(stream_ttfb).label("avg_first_byte_time_ms"),
+                func.max(stream_ttfb).label("max_first_byte_time_ms"),
+            )
+            .group_by(provider_name_expr, model_name_expr)
+            .order_by(func.count().desc(), provider_name_expr, model_name_expr)
+        )
+        model_call_stmt = model_call_stmt.where(
+            attempt_where_clause,
+            is_upstream_attempt,
+        )
+        model_call_rows = (
+            (await self.session.execute(model_call_stmt)).mappings().all()
+        )
+        model_call_stats = []
+        for row in model_call_rows:
+            total = int(row["request_count"] or 0)
+            successes = int(row["success_count"] or 0)
+            model_call_stats.append(
+                ModelCallStats(
+                    provider_name=row["provider_name"] or "-",
+                    model_name=row["model_name"] or "-",
+                    request_count=total,
+                    success_count=successes,
+                    failure_count=int(row["failure_count"] or 0),
+                    success_rate=successes / total if total > 0 else 0.0,
+                    avg_first_byte_time_ms=(
+                        float(row["avg_first_byte_time_ms"])
+                        if row["avg_first_byte_time_ms"] is not None
+                        else None
+                    ),
+                    max_first_byte_time_ms=(
+                        float(row["max_first_byte_time_ms"])
+                        if row["max_first_byte_time_ms"] is not None
+                        else None
+                    ),
+                )
+            )
+
         return LogCostStatsResponse(
             summary=summary,
             trend=trend,
             by_model=by_model,
             by_model_tokens=by_model_tokens,
+            model_call_stats=model_call_stats,
         )
 
     async def get_model_stats(
@@ -965,7 +1334,7 @@ class SQLAlchemyLogRepository(LogRepository):
     ) -> list[ApiKeyPeriodCosts]:
         """
         Get daily/weekly/monthly costs for the given API Key IDs in a single query.
-        Uses conditional aggregation with month_start as the outermost cutoff.
+        Include the whole week even when it spans two months.
         """
         if not api_key_ids:
             return []
@@ -1021,7 +1390,8 @@ class SQLAlchemyLogRepository(LogRepository):
             )
             .where(
                 and_(
-                    RequestLogORM.request_time >= month_start_naive,
+                    RequestLogORM.request_time >= min(month_start_naive, week_start_naive),
+                    RequestLogORM.is_completed.is_(True),
                     RequestLogORM.api_key_id.in_(api_key_ids),
                 )
             )

@@ -31,6 +31,7 @@ import { useModel, useTestModel } from '@/lib/hooks';
 import { getApiErrorMessage } from '@/lib/api/error';
 import { formatDuration } from '@/lib/utils';
 import { getProviderProtocolLabel, useProviderProtocolConfigs } from '@/lib/providerProtocols';
+import { isModelTypeProtocolCompatible } from '@/lib/modelProtocol';
 import { ModelMappingProvider, ModelTestResponse, ProtocolType } from '@/types';
 
 interface ModelTestDialogProps {
@@ -67,6 +68,10 @@ export function ModelTestDialog({
   const { configs: protocolConfigs } = useProviderProtocolConfigs();
   const testMutation = useTestModel();
 
+  const modelType = model?.model_type;
+  // Jev has no streaming mode, so the toggle is meaningless for it.
+  const supportsStream = modelType !== 'jev';
+
   const availableProtocols = useMemo(() => {
     const hasProviders = (model?.providers?.length ?? 0) > 0;
     if (!hasProviders) {
@@ -77,13 +82,19 @@ export function ModelTestDialog({
       'openai_responses',
       'anthropic',
       'gemini',
+      'jev',
     ];
+    // Only protocols that can actually serve this model type: testing a Jev
+    // model over a chat protocol would build a payload its provider rejects.
+    const compatible = supported.filter((protocol) =>
+      isModelTypeProtocolCompatible(modelType, protocol),
+    );
     if (protocolConfigs.length === 0) {
-      return supported;
+      return compatible;
     }
     const configured = new Set(protocolConfigs.map((config) => config.protocol));
-    return supported.filter((protocol) => configured.has(protocol));
-  }, [model?.providers, protocolConfigs]);
+    return compatible.filter((protocol) => configured.has(protocol));
+  }, [model?.providers, modelType, protocolConfigs]);
 
   const activeProviders = useMemo(() => {
     return (model?.providers ?? []).filter((p) => p.is_active && p.provider_is_active !== false);
@@ -100,19 +111,13 @@ export function ModelTestDialog({
 
   useEffect(() => {
     if (open) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setSingleResult(null);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setSingleError(null);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setProviderResults([]);
       if (availableProtocols.length > 0) {
         if (!protocol || !availableProtocols.includes(protocol)) {
-          // eslint-disable-next-line react-hooks/set-state-in-effect
           setProtocol(availableProtocols[0]);
         }
       } else if (protocol) {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
         setProtocol('');
       }
     }
@@ -152,7 +157,7 @@ export function ModelTestDialog({
               requestedModel,
               data: {
                 protocol: protocol as ProtocolType,
-                stream,
+                stream: supportsStream && stream,
                 provider_id: provider.provider_id,
                 prompt: prompt.trim() || undefined,
               },
@@ -188,7 +193,7 @@ export function ModelTestDialog({
           requestedModel,
           data: {
             protocol: protocol as ProtocolType,
-            stream,
+            stream: supportsStream && stream,
             provider_id: parseInt(selectedProviderId, 10),
             prompt: prompt.trim() || undefined,
           },
@@ -272,23 +277,6 @@ export function ModelTestDialog({
               </SelectContent>
             </Select>
           </div>
-
-          <div className="flex items-center justify-between rounded-md border px-3 py-2">
-            <div>
-              <Label htmlFor="model-test-stream" className="text-sm">
-                {t('testDialog.stream')}
-              </Label>
-              <p className="text-xs text-muted-foreground">
-                {t('testDialog.streamHint')}
-              </p>
-            </div>
-            <Switch
-              id="model-test-stream"
-              checked={stream}
-              onCheckedChange={setStream}
-            />
-          </div>
-
           <div className="grid gap-2">
             <Label htmlFor="model-test-prompt">{t('testDialog.customPrompt')}</Label>
             <Textarea
@@ -300,6 +288,23 @@ export function ModelTestDialog({
               className="font-mono text-sm resize-none"
             />
           </div>
+          {supportsStream && (
+            <div className="flex items-center justify-between rounded-md border px-3 py-2">
+              <div>
+                <Label htmlFor="model-test-stream" className="text-sm">
+                  {t('testDialog.stream')}
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  {t('testDialog.streamHint')}
+                </p>
+              </div>
+              <Switch
+                id="model-test-stream"
+                checked={stream}
+                onCheckedChange={setStream}
+              />
+            </div>
+          )}
         </div>
 
         {singleError ? (

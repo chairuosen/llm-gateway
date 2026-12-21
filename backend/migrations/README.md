@@ -21,12 +21,14 @@ psql -U username -d database_name -f migrations/add_is_stream_column.sql
 - `add_is_stream_column.sql` - Adds the `is_stream` boolean field to the `request_logs` table to indicate whether a request is a stream request.
 - `add_extra_headers_column.sql` - Adds the `extra_headers` JSON field to the `service_providers` table for custom headers.
 - `add_provider_options_column.sql` - Adds the `provider_options` JSON field to the `service_providers` table for provider options.
+- `add_disable_thinking_column.sql` - Adds the model-level flag that forces provider-specific thinking controls off.
 - `add_protocol_conversion_columns.sql` - Adds protocol conversion tracking columns to `request_logs` for debugging and analysis:
   - `request_protocol` - Client request protocol (openai/anthropic)
   - `supplier_protocol` - Upstream supplier protocol (openai/anthropic)
   - `converted_request_body` - Request body after protocol conversion
   - `upstream_response_body` - Original upstream response before protocol conversion
 - `remove_model_provider_unique_constraint.sql` - Drops the unique constraint on `(requested_model, provider_id)` to allow duplicate provider mappings per model.
+- `add_api_key_record_details_column.sql` - Adds the `record_details` boolean field to the `api_keys` table. When `FALSE`, requests using the key skip storing the detail payload (request/response bodies and headers); main-table metadata is always recorded.
 
 ## Data Migrations
 

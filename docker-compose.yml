@@ -53,7 +53,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: llm-gateway:local
+    image: ${GATEWAY_IMAGE:-llm-gateway:local}
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,6 +67,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-llm_gateway}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-llm_gateway}
       REDIS_URL: ${REDIS_URL:-redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0}
       KV_STORE_TYPE: ${KV_STORE_TYPE:-redis}
+      ALLOW_PRIVATE_IP_PROVIDER: ${ALLOW_PRIVATE_IP_PROVIDER:-false}
+      PROVIDER_HEALTH_MIN_SAMPLES: ${PROVIDER_HEALTH_MIN_SAMPLES:-2}
       ENABLE_VIEW_API_KEYS: ${ENABLE_VIEW_API_KEYS:-false}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}

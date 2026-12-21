@@ -21,6 +21,7 @@ from ..ir import (
     IRResponseFormat,
     IRStreamEvent,
     IRTextBlock,
+    IRThinkingBlock,
     IRToolChoice,
     IRToolDeclaration,
     IRToolResultBlock,
@@ -32,6 +33,13 @@ from ..ir import (
     ToolChoiceType,
 )
 from .exceptions import ConversionError, ValidationError
+from .openai_chat_stream import OpenAIChatStreamBlocks, reasoning_text
+from .schema_utils import omit_null_required
+from .thinking_extra import (
+    thinking_block_to_dict,
+    thinking_blocks_from_tool_call,
+    thinking_extra,
+)
 
 
 class OpenAIChatDecoder:
@@ -42,50 +50,8 @@ class OpenAIChatDecoder:
 
     def _reset_stream_state(self):
         """Reset per-stream state. Called at init and can be called between streams."""
-        # Mapping from tool call ID to assigned content block index
-        self._stream_tool_id_to_index: Dict[str, int] = {}
-        # Next available content block index
-        self._stream_next_block_index: int = 0
-        # Currently active content block index (for emitting CONTENT_BLOCK_STOP)
-        self._stream_active_block_index: Optional[int] = None
-        # Whether a text content block has been started
-        self._stream_text_block_started: bool = False
-        # Whether MESSAGE_START has been emitted
-        self._stream_message_started: bool = False
-
-    def _resolve_tool_call_index(self, tc: Dict[str, Any]) -> int:
-        """Resolve the correct content block index for a streaming tool call.
-
-        Handles the case where some providers (e.g. Google Gemini's OpenAI-compatible
-        endpoint) don't include an ``index`` field in tool_call objects. When ``index``
-        is missing, the tool call ID is used to track and assign unique indices.
-        """
-        # If index is explicitly provided, use it and track
-        if "index" in tc:
-            index = tc["index"]
-            if "id" in tc:
-                self._stream_tool_id_to_index[tc["id"]] = index
-            # Ensure next_block_index stays ahead
-            self._stream_next_block_index = max(
-                self._stream_next_block_index, index + 1
-            )
-            return index
-
-        # No index field — resolve from tool call ID
-        if "id" in tc:
-            tc_id = tc["id"]
-            if tc_id in self._stream_tool_id_to_index:
-                return self._stream_tool_id_to_index[tc_id]
-            # New tool call without index — assign next available
-            index = self._stream_next_block_index
-            self._stream_tool_id_to_index[tc_id] = index
-            self._stream_next_block_index = index + 1
-            return index
-
-        # No index and no id — continuation of the active block
-        if self._stream_active_block_index is not None:
-            return self._stream_active_block_index
-        return 0
+        self._stream_blocks = OpenAIChatStreamBlocks()
+        self._stream_message_started = False
 
     def decode_request(self, payload: Dict[str, Any]) -> IRRequest:
         """Decode an OpenAI Chat request to IR."""
@@ -166,7 +132,16 @@ class OpenAIChatDecoder:
 
             # Decode tool calls (for assistant messages)
             if "tool_calls" in msg:
-                for tc in msg["tool_calls"]:
+                for position, tc in enumerate(msg["tool_calls"] or []):
+                    # Replay signed thinking carried on the tool call. The first
+                    # call's blocks open the message (Anthropic requires an
+                    # assistant tool-use turn to start with thinking); later
+                    # ones stay right before their own tool_use (interleaved).
+                    thinking = thinking_blocks_from_tool_call(tc)
+                    if position == 0:
+                        ir_message.content[0:0] = thinking
+                    else:
+                        ir_message.content.extend(thinking)
                     tool_use = IRToolUseBlock(
                         id=tc.get("id", ""),
                         name=tc.get("function", {}).get("name", ""),
@@ -352,6 +327,11 @@ class OpenAIChatDecoder:
 
             # Decode message content
             message = choice.get("message", {})
+            # De-facto reasoning fields of OpenAI-compatible providers
+            # (DeepSeek/Qwen/Kimi/vLLM: reasoning_content, OpenRouter: reasoning).
+            reasoning = reasoning_text(message)
+            if reasoning:
+                ir.content.append(IRThinkingBlock(thinking=reasoning, signature=""))
             content = message.get("content")
             if content:
                 ir.content.append(IRTextBlock(text=content))
@@ -405,7 +385,7 @@ class OpenAIChatDecoder:
 
         # Handle [DONE] marker
         if event == "[DONE]":
-            return [IRStreamEvent(type=StreamEventType.DONE)]
+            return self.finish_stream() + [IRStreamEvent(type=StreamEventType.DONE)]
 
         ir_events = []
 
@@ -444,79 +424,11 @@ class OpenAIChatDecoder:
                 )
             )
 
-        # Content delta
-        if "content" in delta and delta["content"]:
-            # Track text block to offset tool call indices correctly
-            if not self._stream_text_block_started:
-                self._stream_text_block_started = True
-                text_index = self._stream_next_block_index
-                self._stream_next_block_index = text_index + 1
-                self._stream_active_block_index = text_index
-            ir_events.append(
-                IRStreamEvent(
-                    type=StreamEventType.CONTENT_BLOCK_DELTA,
-                    index=self._stream_active_block_index
-                    if self._stream_text_block_started
-                    else 0,
-                    delta_type="text",
-                    delta_text=delta["content"],
-                )
-            )
+        ir_events.extend(self._stream_blocks.feed(delta))
 
-        # Tool calls delta
-        if "tool_calls" in delta:
-            for tc in delta["tool_calls"]:
-                index = self._resolve_tool_call_index(tc)
-                func = tc.get("function", {})
-
-                # Tool call start (has id and name)
-                if "id" in tc:
-                    # Close previous active content block if switching to a new one
-                    if (
-                        self._stream_active_block_index is not None
-                        and self._stream_active_block_index != index
-                    ):
-                        ir_events.append(
-                            IRStreamEvent(
-                                type=StreamEventType.CONTENT_BLOCK_STOP,
-                                index=self._stream_active_block_index,
-                            )
-                        )
-
-                    self._stream_active_block_index = index
-                    ir_events.append(
-                        IRStreamEvent(
-                            type=StreamEventType.CONTENT_BLOCK_START,
-                            index=index,
-                            content_block=IRToolUseBlock(
-                                id=tc["id"],
-                                name=func.get("name", ""),
-                            ),
-                        )
-                    )
-
-                # Arguments delta
-                if "arguments" in func:
-                    ir_events.append(
-                        IRStreamEvent(
-                            type=StreamEventType.CONTENT_BLOCK_DELTA,
-                            index=index,
-                            delta_type="input_json",
-                            delta_json=func["arguments"],
-                        )
-                    )
-
-        # Finish reason
+        # Finish reason closes all queued content before the message delta.
         if finish_reason:
-            # Close any active content block before message delta
-            if self._stream_active_block_index is not None:
-                ir_events.append(
-                    IRStreamEvent(
-                        type=StreamEventType.CONTENT_BLOCK_STOP,
-                        index=self._stream_active_block_index,
-                    )
-                )
-                self._stream_active_block_index = None
+            ir_events.extend(self.finish_stream())
 
             ir_events.append(
                 IRStreamEvent(
@@ -526,6 +438,10 @@ class OpenAIChatDecoder:
             )
 
         return ir_events
+
+    def finish_stream(self) -> List[IRStreamEvent]:
+        """Flush buffered content on EOF, including streams without a finish chunk."""
+        return self._stream_blocks.finish()
 
     def _parse_sse_line(self, line: str) -> Optional[Union[Dict[str, Any], str]]:
         """Parse an SSE data line."""
@@ -573,10 +489,11 @@ class OpenAIChatDecoder:
         return "application/octet-stream", data_url
 
     def _parse_json_safely(self, json_str: str) -> Dict[str, Any]:
-        """Safely parse JSON string."""
+        """Parse tool arguments, falling back when they are not a JSON object."""
         try:
-            return json.loads(json_str) if json_str else {}
-        except json.JSONDecodeError:
+            value = json.loads(json_str) if json_str else {}
+            return value if isinstance(value, dict) else {}
+        except (json.JSONDecodeError, TypeError):
             return {}
 
 
@@ -766,7 +683,9 @@ class OpenAIChatEncoder:
             if tool.description:
                 encoded["function"]["description"] = tool.description
             if tool.parameters:
-                encoded["function"]["parameters"] = tool.parameters
+                encoded["function"]["parameters"] = omit_null_required(
+                    tool.parameters
+                )
             if tool.strict:
                 encoded["function"]["strict"] = True
             result.append(encoded)
@@ -809,15 +728,30 @@ class OpenAIChatEncoder:
 
         # Extract text content
         text_parts = []
+        reasoning_parts = []
         tool_calls = []
+        # Signed thinking not yet attached to a tool call.
+        pending_thinking: List[Dict[str, Any]] = []
 
         for block in ir.content:
             if isinstance(block, IRTextBlock):
                 text_parts.append(block.text)
+            elif isinstance(block, IRThinkingBlock):
+                if not block.is_redacted and block.thinking:
+                    reasoning_parts.append(block.thinking)
+                replayable = thinking_block_to_dict(block)
+                if replayable:
+                    pending_thinking.append(replayable)
             elif isinstance(block, IRToolUseBlock):
-                tool_calls.append(self._encode_tool_call(block))
+                tool_call = self._encode_tool_call(block)
+                if pending_thinking:
+                    tool_call["extra_content"] = thinking_extra(pending_thinking)
+                    pending_thinking = []
+                tool_calls.append(tool_call)
 
         message["content"] = "".join(text_parts) if text_parts else None
+        if reasoning_parts:
+            message["reasoning_content"] = "".join(reasoning_parts)
 
         if tool_calls:
             message["tool_calls"] = tool_calls
@@ -883,6 +817,17 @@ class OpenAIChatEncoder:
                     {
                         "index": 0,
                         "delta": {"content": ir_event.delta_text},
+                        "finish_reason": None,
+                    }
+                ]
+                events.append(self._format_event(chunk, output_format))
+
+            elif ir_event.delta_type == "thinking" and ir_event.delta_text:
+                chunk = self._create_chunk_base()
+                chunk["choices"] = [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning_content": ir_event.delta_text},
                         "finish_reason": None,
                     }
                 ]

@@ -5,6 +5,7 @@ Defines data structures used by the rule engine.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Optional
 
 
@@ -95,6 +96,7 @@ class CandidateProvider:
         protocol: Provider Protocol (openai/anthropic)
         api_key: Provider API Key
         target_model: Target Model Name (Actual model corresponding to this provider)
+        response_timeout_seconds: No-response timeout for upstream requests
         priority: Priority (Lower value means higher priority)
         weight: Weight (Used for weighted selection)
         billing_mode: Billing mode (token_flat/token_tiered/per_request/per_image)
@@ -118,6 +120,7 @@ class CandidateProvider:
     provider_options: Optional[dict[str, Any]] = None
     proxy_enabled: bool = False
     proxy_url: Optional[str] = None
+    response_timeout_seconds: int = 1800
     priority: int = 0
     weight: int = 1
     billing_mode: Optional[str] = None
@@ -133,3 +136,6 @@ class CandidateProvider:
     model_per_image_price: Optional[float] = None
     model_tiered_pricing: Optional[list[Any]] = None
     provider_mapping_id: Optional[int] = None
+    # Temporary pause window end (UTC). When set to a future time, this
+    # candidate is scheduled last (after all non-paused candidates).
+    paused_until: Optional[datetime] = None

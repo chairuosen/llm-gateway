@@ -13,7 +13,25 @@ from typing_extensions import Literal
 
 BillingMode = Literal["token_flat", "token_tiered", "per_request", "per_image", "inherit_model_default"]
 SelectionStrategyType = Literal["round_robin", "cost_first", "priority"]
-ModelType = Literal["chat", "speech", "transcription", "embedding", "images"]
+ModelType = Literal["chat", "speech", "transcription", "embedding", "images", "alias", "jev"]
+
+
+class LatencyRoutingConfig(BaseModel):
+    """Dynamic routing policy based on streaming time to first text."""
+
+    enabled: bool = False
+    ttft_threshold_ms: int = Field(3000, ge=100, le=300_000)
+    min_samples: int = Field(10, ge=1, le=10_000)
+    breach_count: int = Field(3, ge=1, le=100)
+    penalty_weight_percent: int = Field(30, ge=1, le=100)
+    cooldown_seconds: int = Field(60, ge=1, le=86_400)
+    recovery_count: int = Field(3, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _validate_sample_counts(self) -> "LatencyRoutingConfig":
+        if self.breach_count > self.min_samples:
+            raise ValueError("breach_count must be <= min_samples")
+        return self
 
 
 class TokenTierPrice(BaseModel):
@@ -26,8 +44,11 @@ class TokenTierPrice(BaseModel):
     )
     input_price: float = Field(..., ge=0, description="Input price ($/1M tokens)")
     output_price: float = Field(..., ge=0, description="Output price ($/1M tokens)")
-    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input price ($/1M tokens)")
+    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input (cache READ) price ($/1M tokens)")
     cached_output_price: Optional[float] = Field(None, ge=0, description="Cached output price ($/1M tokens)")
+    cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Cache creation (cache WRITE) price ($/1M tokens)"
+    )
 
 
 class ModelMappingBase(BaseModel):
@@ -39,11 +60,18 @@ class ModelMappingBase(BaseModel):
     )
     # Selection Strategy: round_robin / cost_first / priority
     strategy: SelectionStrategyType = Field("round_robin", description="Selection Strategy")
-    # Model Type: chat / speech / transcription / embedding / images
+    # Model Type: chat / speech / transcription / embedding / images / alias / jev
     model_type: ModelType = Field("chat", description="Model Type")
+    alias_target_model: Optional[str] = Field(
+        None, min_length=1, max_length=100, description="Real model used by an alias"
+    )
     # Model-level matching rules (JSON format)
     matching_rules: Optional[dict[str, Any]] = Field(
         None, description="Model Level Matching Rules"
+    )
+    latency_routing: LatencyRoutingConfig = Field(
+        default_factory=LatencyRoutingConfig,
+        description="Streaming TTFT routing optimization",
     )
 
 
@@ -54,6 +82,8 @@ class ModelMappingCreate(ModelMappingBase):
     capabilities: Optional[dict[str, Any]] = Field(None, description="Model Capabilities")
     # Is Active
     is_active: bool = Field(True, description="Is Active")
+    # Force all requests routed through this model to disable reasoning/thinking.
+    disable_thinking: bool = Field(False, description="Force Disable Thinking")
     # Default pricing (USD per 1,000,000 tokens)
     input_price: Optional[float] = Field(None, description="Input price ($/1M tokens)")
     output_price: Optional[float] = Field(None, description="Output price ($/1M tokens)")
@@ -65,9 +95,11 @@ class ModelMappingCreate(ModelMappingBase):
         None, description="Tiered pricing (based on input tokens)"
     )
     cache_billing_enabled: Optional[bool] = Field(None, description="Enable cache billing")
-    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input price ($/1M tokens)")
+    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input (cache READ) price ($/1M tokens)")
     cached_output_price: Optional[float] = Field(None, ge=0, description="Cached output price ($/1M tokens)")
-    cache_creation_price: Optional[float] = Field(None, ge=0, description="Anthropic cache creation price ($/1M tokens)")
+    cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Cache creation (cache WRITE) price ($/1M tokens)"
+    )
 
     @model_validator(mode="after")
     def _validate_billing(self) -> "ModelMappingCreate":
@@ -94,9 +126,12 @@ class ModelMappingUpdate(BaseModel):
 
     strategy: Optional[SelectionStrategyType] = None
     model_type: Optional[ModelType] = None
+    alias_target_model: Optional[str] = Field(None, min_length=1, max_length=100)
     matching_rules: Optional[dict[str, Any]] = None
+    latency_routing: Optional[LatencyRoutingConfig] = None
     capabilities: Optional[dict[str, Any]] = None
     is_active: Optional[bool] = None
+    disable_thinking: Optional[bool] = None
     input_price: Optional[float] = None
     output_price: Optional[float] = None
     billing_mode: Optional[BillingMode] = None
@@ -106,6 +141,7 @@ class ModelMappingUpdate(BaseModel):
     cache_billing_enabled: Optional[bool] = None
     cached_input_price: Optional[float] = Field(None, ge=0)
     cached_output_price: Optional[float] = Field(None, ge=0)
+    cache_creation_input_price: Optional[float] = Field(None, ge=0)
 
 
 class ModelMapping(ModelMappingBase):
@@ -113,6 +149,7 @@ class ModelMapping(ModelMappingBase):
 
     capabilities: Optional[dict[str, Any]] = None
     is_active: bool = True
+    disable_thinking: bool = False
     input_price: Optional[float] = None
     output_price: Optional[float] = None
     billing_mode: Optional[BillingMode] = None
@@ -122,6 +159,7 @@ class ModelMapping(ModelMappingBase):
     cache_billing_enabled: Optional[bool] = None
     cached_input_price: Optional[float] = None
     cached_output_price: Optional[float] = None
+    cache_creation_input_price: Optional[float] = None
     created_at: datetime
     updated_at: datetime
 
@@ -139,6 +177,14 @@ class ModelMappingResponse(ModelMapping):
     providers: Optional[list["ModelMappingProviderResponse"]] = None
     
     model_config = ConfigDict(from_attributes=True)
+
+
+class ModelAliasTarget(BaseModel):
+    """Lightweight concrete model option for alias selection."""
+
+    requested_model: str
+    model_type: ModelType
+    is_active: bool
 
 
 class ModelMatchRequest(BaseModel):
@@ -167,8 +213,11 @@ class ModelMatchProviderResponse(BaseModel):
         None, description="Tiered pricing (based on input tokens)"
     )
     cache_billing_enabled: Optional[bool] = Field(None, description="Cache billing enabled")
-    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input price ($/1M tokens)")
+    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input (cache READ) price ($/1M tokens)")
     cached_output_price: Optional[float] = Field(None, ge=0, description="Cached output price ($/1M tokens)")
+    cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Cache creation (cache WRITE) price ($/1M tokens)"
+    )
     model_input_price: Optional[float] = Field(
         None, description="Model fallback input price ($/1M tokens)"
     )
@@ -204,6 +253,11 @@ class ModelMappingProviderCreate(ModelMappingProviderBase):
     weight: int = Field(1, ge=1, description="Weight")
     # Is Active
     is_active: bool = Field(True, description="Is Active")
+    # Temporary pause window end (UTC). Future value = temporarily paused
+    # (scheduled last); None/past = normally available.
+    paused_until: Optional[datetime] = Field(
+        None, description="Temporary pause window end (UTC)"
+    )
     # Provider override pricing (USD per 1,000,000 tokens)
     input_price: Optional[float] = Field(None, description="Input price override ($/1M tokens)")
     output_price: Optional[float] = Field(None, description="Output price override ($/1M tokens)")
@@ -221,9 +275,11 @@ class ModelMappingProviderCreate(ModelMappingProviderBase):
     cache_billing_enabled: Optional[bool] = Field(
         None, description="Enable cache billing"
     )
-    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input price ($/1M tokens)")
+    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input (cache READ) price ($/1M tokens)")
     cached_output_price: Optional[float] = Field(None, ge=0, description="Cached output price ($/1M tokens)")
-    cache_creation_price: Optional[float] = Field(None, ge=0, description="Anthropic cache creation price ($/1M tokens)")
+    cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Cache creation (cache WRITE) price ($/1M tokens)"
+    )
 
     @model_validator(mode="after")
     def _validate_billing(self) -> "ModelMappingProviderCreate":
@@ -249,6 +305,8 @@ class ModelMappingProviderUpdate(BaseModel):
     priority: Optional[int] = None
     weight: Optional[int] = Field(None, ge=1)
     is_active: Optional[bool] = None
+    # Temporary pause window end (UTC). Future = pause, explicit null = resume now.
+    paused_until: Optional[datetime] = None
     input_price: Optional[float] = None
     output_price: Optional[float] = None
     billing_mode: Optional[BillingMode] = None
@@ -258,6 +316,7 @@ class ModelMappingProviderUpdate(BaseModel):
     cache_billing_enabled: Optional[bool] = None
     cached_input_price: Optional[float] = Field(None, ge=0)
     cached_output_price: Optional[float] = Field(None, ge=0)
+    cache_creation_input_price: Optional[float] = Field(None, ge=0)
 
 
 class ModelProviderBulkUpgradeRequest(BaseModel):
@@ -281,8 +340,11 @@ class ModelProviderBulkUpgradeRequest(BaseModel):
     cache_billing_enabled: Optional[bool] = Field(
         None, description="Enable cache billing"
     )
-    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input price ($/1M tokens)")
+    cached_input_price: Optional[float] = Field(None, ge=0, description="Cached input (cache READ) price ($/1M tokens)")
     cached_output_price: Optional[float] = Field(None, ge=0, description="Cached output price ($/1M tokens)")
+    cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Cache creation (cache WRITE) price ($/1M tokens)"
+    )
 
     @model_validator(mode="after")
     def _validate_billing(self) -> "ModelProviderBulkUpgradeRequest":
@@ -314,9 +376,11 @@ class ModelMappingProvider(ModelMappingProviderBase):
     cache_billing_enabled: Optional[bool] = None
     cached_input_price: Optional[float] = None
     cached_output_price: Optional[float] = None
+    cache_creation_input_price: Optional[float] = None
     priority: int = 0
     weight: int = 1
     is_active: bool = True
+    paused_until: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
@@ -332,6 +396,42 @@ class ModelMappingProviderResponse(ModelMappingProvider):
     provider_protocol: Optional[str] = Field(None, description="Provider Protocol Type")
     # Provider Active Status
     provider_is_active: Optional[bool] = Field(None, description="Provider Active Status")
+    # Runtime health state from the soft circuit breaker (not persisted config)
+    health_degraded: bool = Field(False, description="Runtime health degraded")
+    health_sample_count: int = Field(0, description="Health-window sample count")
+    health_failure_count: int = Field(0, description="Health-window failure count")
+    health_failure_rate: float = Field(0.0, description="Health-window failure rate")
+    # Resolved billing config for history copy/apply scenarios
+    resolved_billing_mode: Optional[BillingMode] = Field(
+        None, description="Resolved billing mode after applying model fallback"
+    )
+    resolved_input_price: Optional[float] = Field(
+        None, description="Resolved input price ($/1M tokens)"
+    )
+    resolved_output_price: Optional[float] = Field(
+        None, description="Resolved output price ($/1M tokens)"
+    )
+    resolved_per_request_price: Optional[float] = Field(
+        None, description="Resolved per-request price ($)"
+    )
+    resolved_per_image_price: Optional[float] = Field(
+        None, description="Resolved per-image price ($)"
+    )
+    resolved_tiered_pricing: Optional[list[TokenTierPrice]] = Field(
+        None, description="Resolved tiered pricing"
+    )
+    resolved_cache_billing_enabled: Optional[bool] = Field(
+        None, description="Resolved cache billing enabled"
+    )
+    resolved_cached_input_price: Optional[float] = Field(
+        None, ge=0, description="Resolved cached input (cache READ) price ($/1M tokens)"
+    )
+    resolved_cached_output_price: Optional[float] = Field(
+        None, ge=0, description="Resolved cached output price ($/1M tokens)"
+    )
+    resolved_cache_creation_input_price: Optional[float] = Field(
+        None, ge=0, description="Resolved cache creation (cache WRITE) price ($/1M tokens)"
+    )
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -350,7 +450,7 @@ class ModelProviderExport(BaseModel):
     cache_billing_enabled: Optional[bool] = None
     cached_input_price: Optional[float] = None
     cached_output_price: Optional[float] = None
-    cache_creation_price: Optional[float] = None
+    cache_creation_input_price: Optional[float] = None
     priority: int = 0
     weight: int = 1
     is_active: bool = True

@@ -39,6 +39,8 @@ class SQLAlchemyApiKeyRepository(ApiKeyRepository):
             key_name=entity.key_name,
             key_value=entity.key_value,
             is_active=entity.is_active,
+            record_details=entity.record_details,
+            is_mcp_admin=entity.is_mcp_admin,
             created_at=ensure_utc(entity.created_at),
             last_used_at=ensure_utc(entity.last_used_at),
             daily_cost_limit=float(entity.daily_cost_limit) if entity.daily_cost_limit is not None else None,
@@ -46,13 +48,14 @@ class SQLAlchemyApiKeyRepository(ApiKeyRepository):
             monthly_cost_limit=float(entity.monthly_cost_limit) if entity.monthly_cost_limit is not None else None,
             allowed_models=list(entity.allowed_models) if entity.allowed_models is not None else None,
         )
-    
+
     async def create(self, data: ApiKeyCreate, key_value: str) -> ApiKeyModel:
         """Create API Key"""
         entity = ApiKeyORM(
             key_name=data.key_name,
             key_value=key_value,
             is_active=True,
+            record_details=data.record_details,
             allowed_models=data.allowed_models,
         )
         self.session.add(entity)
@@ -63,13 +66,19 @@ class SQLAlchemyApiKeyRepository(ApiKeyRepository):
     async def get_by_id(self, id: int) -> Optional[ApiKeyModel]:
         """Get API Key by ID"""
         result = await self.session.execute(
-            select(ApiKeyORM).where(ApiKeyORM.id == id)
+            select(ApiKeyORM).where(ApiKeyORM.id == id).execution_options(populate_existing=True)
         )
         entity = result.scalar_one_or_none()
         return self._to_domain(entity) if entity else None
     
     async def get_by_key_value(self, key_value: str) -> Optional[ApiKeyModel]:
         """Get API Key by key value (for authentication)"""
+        from app.config import get_settings
+        if get_settings().COMMERCIAL_ENABLED and key_value.startswith("sha256:"):
+            return None
+        if get_settings().COMMERCIAL_ENABLED and key_value.startswith("sqb-"):
+            from squirrel_commercial.core import digest
+            key_value = digest(key_value)
         result = await self.session.execute(
             select(ApiKeyORM).where(ApiKeyORM.key_value == key_value)
         )

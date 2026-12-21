@@ -19,13 +19,25 @@ from app.domain.model import (
     ModelProviderBulkUpgradeRequest,
     ModelMappingProviderUpdate,
     ModelMappingProviderResponse,
+    ModelAliasTarget,
+)
+from app.common.provider_protocols import (
+    is_model_type_protocol_compatible,
+    model_type_protocol_mismatch_message,
 )
 from app.repositories.model_repo import ModelRepository
 from app.repositories.provider_repo import ProviderRepository
-from app.common.costs import calculate_cost_from_billing, resolve_billing
+from app.common.costs import (
+    BILLING_MODE_TOKEN_FLAT,
+    calculate_cost_from_billing,
+    resolve_billing,
+)
 from app.rules.context import RuleContext, TokenUsage
 from app.rules.engine import RuleEngine
 from app.services.retry_handler import RetryHandler
+from app.services.model_alias import resolve_alias_target
+from app.services.provider_health import ProviderHealthTracker
+from app.services.stream_latency import StreamLatencyTracker
 from app.services.strategy import CostFirstStrategy, PriorityStrategy, RoundRobinStrategy, SelectionStrategy
 
 
@@ -40,6 +52,8 @@ class ModelService:
         self,
         model_repo: ModelRepository,
         provider_repo: ProviderRepository,
+        health_tracker: ProviderHealthTracker | None = None,
+        latency_tracker: StreamLatencyTracker | None = None,
     ):
         """
         Initialize Service
@@ -50,6 +64,8 @@ class ModelService:
         """
         self.model_repo = model_repo
         self.provider_repo = provider_repo
+        self._health_tracker = health_tracker
+        self._latency_tracker = latency_tracker
         self._round_robin_strategy = RoundRobinStrategy()
         self._cost_first_strategy = CostFirstStrategy()
         self._priority_strategy = PriorityStrategy()
@@ -76,7 +92,8 @@ class ModelService:
                 message=f"Model '{data.requested_model}' already exists",
                 code="duplicate_model",
             )
-        
+
+        data = await self._normalize_alias_create(data)
         mapping = await self.model_repo.create_mapping(data)
         return await self._to_mapping_response(mapping)
     
@@ -102,6 +119,9 @@ class ModelService:
         
         return await self._to_mapping_response(mapping, include_providers=True)
 
+    async def get_alias_targets(self) -> list[ModelAliasTarget]:
+        return await self.model_repo.get_alias_targets()
+
     async def match_providers(
         self,
         requested_model: str,
@@ -117,14 +137,18 @@ class ModelService:
                 code="model_not_found",
             )
 
+        routing_model, mapping = await resolve_alias_target(
+            self.model_repo, requested_model, mapping
+        )
+
         if not mapping.is_active:
             raise ServiceError(
-                message=f"Model '{requested_model}' is disabled",
+                message=f"Model '{routing_model}' is disabled",
                 code="model_disabled",
             )
 
         provider_mappings = await self.model_repo.get_provider_mappings(
-            requested_model=requested_model,
+            requested_model=routing_model,
             is_active=True,
         )
 
@@ -151,9 +175,9 @@ class ModelService:
             raise ServiceError(message="No available providers", code="no_available_provider")
 
         headers = self._normalize_headers(data.headers, data.api_key)
-        request_body = {"model": requested_model}
+        request_body = {"model": routing_model}
         context = RuleContext(
-            current_model=requested_model,
+            current_model=routing_model,
             headers=headers,
             request_body=request_body,
             token_usage=TokenUsage(input_tokens=data.input_tokens),
@@ -173,7 +197,12 @@ class ModelService:
             )
 
         strategy = self._get_strategy(mapping.strategy)
-        retry_handler = RetryHandler(strategy)
+        retry_handler = RetryHandler(
+            strategy,
+            self._health_tracker,
+            self._latency_tracker,
+            mapping.latency_routing,
+        )
         ordered_candidates = await retry_handler.get_ordered_candidates(
             candidates,
             requested_model,
@@ -242,6 +271,7 @@ class ModelService:
         target_model_name: Optional[str] = None,
         model_type: Optional[str] = None,
         strategy: Optional[str] = None,
+        sort_by: Optional[str] = None,
     ) -> tuple[list[ModelMappingResponse], int]:
         """
         Get Model Mapping List
@@ -265,7 +295,8 @@ class ModelService:
             requested_model=requested_model,
             target_model_name=target_model_name,
             model_type=model_type,
-            strategy=strategy
+            strategy=strategy,
+            sort_by=sort_by,
         )
         
         responses = []
@@ -296,9 +327,46 @@ class ModelService:
                 message=f"Model '{requested_model}' not found",
                 code="model_not_found",
             )
-        
+
+        data = await self._normalize_alias_update(requested_model, existing, data)
+        await self._validate_model_type_against_providers(requested_model, existing, data)
         mapping = await self.model_repo.update_mapping(requested_model, data)
         return await self._to_mapping_response(mapping)  # type: ignore
+
+    async def _validate_model_type_against_providers(
+        self,
+        requested_model: str,
+        existing: ModelMapping,
+        data: ModelMappingUpdate,
+    ) -> None:
+        """Reject a model_type change that would orphan bound providers.
+
+        Changing a model to or from ``jev`` while providers of the other
+        protocol family are still attached would leave a configuration whose
+        requests can only fail at forward time.
+        """
+        new_type = data.model_type
+        if new_type is None or new_type == existing.model_type:
+            return
+
+        mappings = await self.model_repo.get_all_provider_mappings(
+            requested_model=requested_model
+        )
+        for item in mappings:
+            provider = await self.provider_repo.get_by_id(item.provider_id)
+            if not provider:
+                continue
+            if not is_model_type_protocol_compatible(new_type, provider.protocol):
+                raise ValidationError(
+                    message=(
+                        f"Cannot change model type to '{new_type}': "
+                        + model_type_protocol_mismatch_message(
+                            new_type, provider.protocol, provider.name
+                        )
+                        + ". Remove or repoint the incompatible provider first."
+                    ),
+                    code="model_protocol_mismatch",
+                )
     
     async def delete_mapping(self, requested_model: str) -> None:
         """
@@ -316,8 +384,104 @@ class ModelService:
                 message=f"Model '{requested_model}' not found",
                 code="model_not_found",
             )
-        
+
+        aliases = await self.model_repo.get_aliases_for_target(requested_model)
+        if aliases:
+            alias_names = ", ".join(alias.requested_model for alias in aliases)
+            raise ConflictError(
+                message=f"Model '{requested_model}' is referenced by aliases: {alias_names}",
+                code="model_referenced_by_alias",
+            )
+
         await self.model_repo.delete_mapping(requested_model)
+
+    async def _validate_alias_target(
+        self, requested_model: str, alias_target_model: Optional[str]
+    ) -> None:
+        if not alias_target_model or alias_target_model == requested_model:
+            raise ValidationError(
+                message="Alias target must be an existing non-alias model",
+                code="invalid_alias_target",
+            )
+        target = await self.model_repo.get_mapping(alias_target_model)
+        if not target or target.model_type == "alias":
+            raise ValidationError(
+                message="Alias target must be an existing non-alias model",
+                code="invalid_alias_target",
+            )
+
+    async def _normalize_alias_create(self, data: ModelMappingCreate) -> ModelMappingCreate:
+        if data.model_type != "alias":
+            return data.model_copy(update={"alias_target_model": None})
+        await self._validate_alias_target(data.requested_model, data.alias_target_model)
+        return data.model_copy(
+            update={
+                "strategy": "round_robin",
+                "matching_rules": None,
+                "capabilities": None,
+                "billing_mode": None,
+                "input_price": None,
+                "output_price": None,
+                "per_request_price": None,
+                "per_image_price": None,
+                "tiered_pricing": None,
+                "cache_billing_enabled": False,
+                "cached_input_price": None,
+                "cached_output_price": None,
+                "cache_creation_input_price": None,
+                "is_active": True,
+                "disable_thinking": False,
+            }
+        )
+
+    async def _normalize_alias_update(
+        self,
+        requested_model: str,
+        existing: ModelMapping,
+        data: ModelMappingUpdate,
+    ) -> ModelMappingUpdate:
+        next_type = data.model_type or existing.model_type
+        next_target = (
+            data.alias_target_model
+            if "alias_target_model" in data.model_fields_set
+            else existing.alias_target_model
+        )
+        if next_type != "alias":
+            return data.model_copy(update={"alias_target_model": None})
+
+        if existing.model_type != "alias":
+            aliases = await self.model_repo.get_aliases_for_target(requested_model)
+            if aliases:
+                alias_names = ", ".join(alias.requested_model for alias in aliases)
+                raise ConflictError(
+                    message=(
+                        f"Model '{requested_model}' is referenced by aliases: {alias_names}"
+                    ),
+                    code="model_referenced_by_alias",
+                )
+
+        await self._validate_alias_target(requested_model, next_target)
+        return data.model_copy(
+            update={
+                "model_type": "alias",
+                "alias_target_model": next_target,
+                "strategy": "round_robin",
+                "matching_rules": None,
+                "capabilities": None,
+                "billing_mode": None,
+                "input_price": None,
+                "output_price": None,
+                "per_request_price": None,
+                "per_image_price": None,
+                "tiered_pricing": None,
+                "cache_billing_enabled": False,
+                "cached_input_price": None,
+                "cached_output_price": None,
+                "cache_creation_input_price": None,
+                "is_active": True,
+                "disable_thinking": False,
+            }
+        )
 
     @staticmethod
     def _normalize_headers(
@@ -369,6 +533,11 @@ class ModelService:
                 message=f"Model '{data.requested_model}' not found",
                 code="model_not_found",
             )
+        if model.model_type == "alias":
+            raise ValidationError(
+                message="Provider configuration is not allowed for alias models",
+                code="alias_provider_not_allowed",
+            )
         
         # Check if provider exists
         provider = await self.provider_repo.get_by_id(data.provider_id)
@@ -377,7 +546,17 @@ class ModelService:
                 message=f"Provider with id {data.provider_id} not found",
                 code="provider_not_found",
             )
-        
+
+        # A Jev model can only be served by a Jev provider and vice versa;
+        # there is no conversion between Jev and the chat protocols.
+        if not is_model_type_protocol_compatible(model.model_type, provider.protocol):
+            raise ValidationError(
+                message=model_type_protocol_mismatch_message(
+                    model.model_type, provider.protocol, provider.name
+                ),
+                code="model_protocol_mismatch",
+            )
+
         return await self.model_repo.add_provider_mapping(data)
     
     async def get_provider_mappings(
@@ -430,11 +609,58 @@ class ModelService:
             if existing is None or item.updated_at > existing.updated_at:
                 latest_by_group[group_key] = item
 
+        resolved_items: list[ModelMappingProviderResponse] = []
+        for item in latest_by_group.values():
+            resolved_items.append(await self._apply_resolved_billing_config(item))
+
         return sorted(
-            latest_by_group.values(),
+            resolved_items,
             key=lambda item: item.updated_at,
             reverse=True,
         )
+
+    async def _apply_resolved_billing_config(
+        self, item: ModelMappingProviderResponse
+    ) -> ModelMappingProviderResponse:
+        model = await self.model_repo.get_mapping(item.requested_model)
+        provider_mode = item.billing_mode or BILLING_MODE_TOKEN_FLAT
+
+        if provider_mode == "inherit_model_default":
+            item.resolved_billing_mode = (
+                model.billing_mode
+                if model and model.billing_mode is not None
+                else BILLING_MODE_TOKEN_FLAT
+            )
+            item.resolved_input_price = model.input_price if model else None
+            item.resolved_output_price = model.output_price if model else None
+            item.resolved_per_request_price = model.per_request_price if model else None
+            item.resolved_per_image_price = model.per_image_price if model else None
+            item.resolved_tiered_pricing = model.tiered_pricing if model else None
+            item.resolved_cache_billing_enabled = (
+                model.cache_billing_enabled if model else None
+            )
+            item.resolved_cached_input_price = (
+                model.cached_input_price if model else None
+            )
+            item.resolved_cached_output_price = (
+                model.cached_output_price if model else None
+            )
+            item.resolved_cache_creation_input_price = (
+                model.cache_creation_input_price if model else None
+            )
+            return item
+
+        item.resolved_billing_mode = provider_mode
+        item.resolved_input_price = item.input_price
+        item.resolved_output_price = item.output_price
+        item.resolved_per_request_price = item.per_request_price
+        item.resolved_per_image_price = item.per_image_price
+        item.resolved_tiered_pricing = item.tiered_pricing
+        item.resolved_cache_billing_enabled = item.cache_billing_enabled
+        item.resolved_cached_input_price = item.cached_input_price
+        item.resolved_cached_output_price = item.cached_output_price
+        item.resolved_cache_creation_input_price = item.cache_creation_input_price
+        return item
     
     async def update_provider_mapping(
         self, id: int, data: ModelMappingProviderUpdate
@@ -480,6 +706,7 @@ class ModelService:
             "cache_billing_enabled": existing.cache_billing_enabled or False,
             "cached_input_price": existing.cached_input_price,
             "cached_output_price": existing.cached_output_price,
+            "cache_creation_input_price": existing.cache_creation_input_price,
         }
         merged.update(update_data)
         if merged.get("cache_billing_enabled") is None:
@@ -538,6 +765,10 @@ class ModelService:
             per_request_price=data.per_request_price,
             per_image_price=data.per_image_price,
             tiered_pricing=data.tiered_pricing,
+            cache_billing_enabled=bool(data.cache_billing_enabled),
+            cached_input_price=data.cached_input_price,
+            cached_output_price=data.cached_output_price,
+            cache_creation_input_price=data.cache_creation_input_price,
         )
 
         # Validate merged billing config before writing.
@@ -558,6 +789,10 @@ class ModelService:
                 "per_request_price": existing.per_request_price,
                 "per_image_price": existing.per_image_price,
                 "tiered_pricing": existing.tiered_pricing,
+                "cache_billing_enabled": existing.cache_billing_enabled,
+                "cached_input_price": existing.cached_input_price,
+                "cached_output_price": existing.cached_output_price,
+                "cache_creation_input_price": existing.cache_creation_input_price,
             }
             merged.update(update_data.model_dump(exclude_unset=True))
             ModelMappingProviderCreate(**merged)
@@ -632,7 +867,7 @@ class ModelService:
                         cache_billing_enabled=pm.cache_billing_enabled,
                         cached_input_price=pm.cached_input_price,
                         cached_output_price=pm.cached_output_price,
-                        cache_creation_price=getattr(pm, "cache_creation_price", None),
+                        cache_creation_input_price=pm.cache_creation_input_price,
                         priority=pm.priority,
                         weight=pm.weight,
                         is_active=pm.is_active
@@ -644,8 +879,11 @@ class ModelService:
                     requested_model=m.requested_model,
                     strategy=m.strategy,
                     model_type=m.model_type,
+                    alias_target_model=m.alias_target_model,
                     capabilities=m.capabilities,
                     is_active=m.is_active,
+                    disable_thinking=m.disable_thinking,
+                    latency_routing=m.latency_routing,
                     input_price=m.input_price,
                     output_price=m.output_price,
                     billing_mode=m.billing_mode,
@@ -655,7 +893,7 @@ class ModelService:
                     cache_billing_enabled=m.cache_billing_enabled,
                     cached_input_price=m.cached_input_price,
                     cached_output_price=m.cached_output_price,
-                    cache_creation_price=getattr(m, "cache_creation_price", None),
+                    cache_creation_input_price=m.cache_creation_input_price,
                     providers=providers_export
                 )
             )
@@ -676,17 +914,30 @@ class ModelService:
         skipped = 0
         errors = []
         
-        for item in data:
+        # Import concrete models first so aliases can validate their targets even
+        # when the export file listed aliases before their real models.
+        ordered_data = sorted(data, key=lambda item: item.model_type == "alias")
+        for item in ordered_data:
             # Check if model already exists
             existing = await self.model_repo.get_mapping(item.requested_model)
             if existing:
                 skipped += 1
                 continue
-            
+
             # Create model mapping
             try:
-                await self.model_repo.create_mapping(item)
-                
+                normalized = await self._normalize_alias_create(
+                    ModelMappingCreate(
+                        **item.model_dump(exclude={"providers"})
+                    )
+                )
+                await self.model_repo.create_mapping(normalized)
+
+                # Alias models never own provider mappings.
+                if normalized.model_type == "alias":
+                    success += 1
+                    continue
+
                 # Create provider mappings
                 for p_item in item.providers:
                     provider = await self.provider_repo.get_by_name(p_item.provider_name)
@@ -696,6 +947,20 @@ class ModelService:
                         )
                         continue
                     
+                    if not is_model_type_protocol_compatible(
+                        normalized.model_type, provider.protocol
+                    ):
+                        errors.append(
+                            f"Model '{item.requested_model}': "
+                            + model_type_protocol_mismatch_message(
+                                normalized.model_type,
+                                provider.protocol,
+                                provider.name,
+                            )
+                            + ". Mapping skipped."
+                        )
+                        continue
+
                     from app.domain.model import ModelMappingProviderCreate
                     billing_mode = p_item.billing_mode or "token_flat"
                     input_price = p_item.input_price
@@ -722,7 +987,7 @@ class ModelService:
                             cache_billing_enabled=p_item.cache_billing_enabled,
                             cached_input_price=p_item.cached_input_price,
                             cached_output_price=p_item.cached_output_price,
-                            cache_creation_price=p_item.cache_creation_price,
+                            cache_creation_input_price=p_item.cache_creation_input_price,
                             priority=p_item.priority,
                             weight=p_item.weight,
                             is_active=p_item.is_active
@@ -748,11 +1013,31 @@ class ModelService:
         Returns:
             ModelMappingResponse: Response model
         """
+        effective_mapping = mapping
+        effective_requested_model = mapping.requested_model
+        if mapping.model_type == "alias" and mapping.alias_target_model:
+            target_mapping = await self.model_repo.get_mapping(mapping.alias_target_model)
+            if target_mapping is not None:
+                effective_mapping = target_mapping
+                effective_requested_model = target_mapping.requested_model
+
         providers = None
         if include_providers:
             providers = await self.model_repo.get_provider_mappings(
-                requested_model=mapping.requested_model
+                requested_model=effective_requested_model
             )
+            if self._health_tracker is not None and providers:
+                health_by_mapping = await self._health_tracker.get_mapping_snapshots(
+                    provider.id for provider in providers
+                )
+                for provider in providers:
+                    health = health_by_mapping.get(provider.id)
+                    if health is None:
+                        continue
+                    provider.health_degraded = health.degraded
+                    provider.health_sample_count = health.sample_count
+                    provider.health_failure_count = health.failure_count
+                    provider.health_failure_rate = health.failure_rate
             provider_count = len(providers)
             # Active provider count requires both: mapping is_active AND provider is_active
             active_provider_count = sum(
@@ -761,27 +1046,31 @@ class ModelService:
             )
         else:
             provider_count = await self.model_repo.get_provider_count(
-                mapping.requested_model
+                effective_requested_model
             )
             active_provider_count = await self.model_repo.get_active_provider_count(
-                mapping.requested_model
+                effective_requested_model
             )
         
         return ModelMappingResponse(
             requested_model=mapping.requested_model,
-            strategy=mapping.strategy,
+            strategy=effective_mapping.strategy,
             model_type=mapping.model_type,
-            capabilities=mapping.capabilities,
-            is_active=mapping.is_active,
-            input_price=mapping.input_price,
-            output_price=mapping.output_price,
-            billing_mode=mapping.billing_mode,
-            per_request_price=mapping.per_request_price,
-            per_image_price=mapping.per_image_price,
-            tiered_pricing=mapping.tiered_pricing,
-            cache_billing_enabled=mapping.cache_billing_enabled,
-            cached_input_price=mapping.cached_input_price,
-            cached_output_price=mapping.cached_output_price,
+            alias_target_model=mapping.alias_target_model,
+            capabilities=effective_mapping.capabilities,
+            latency_routing=effective_mapping.latency_routing,
+            is_active=effective_mapping.is_active,
+            disable_thinking=effective_mapping.disable_thinking,
+            input_price=effective_mapping.input_price,
+            output_price=effective_mapping.output_price,
+            billing_mode=effective_mapping.billing_mode,
+            per_request_price=effective_mapping.per_request_price,
+            per_image_price=effective_mapping.per_image_price,
+            tiered_pricing=effective_mapping.tiered_pricing,
+            cache_billing_enabled=effective_mapping.cache_billing_enabled,
+            cached_input_price=effective_mapping.cached_input_price,
+            cached_output_price=effective_mapping.cached_output_price,
+            cache_creation_input_price=effective_mapping.cache_creation_input_price,
             created_at=mapping.created_at,
             updated_at=mapping.updated_at,
             provider_count=provider_count,

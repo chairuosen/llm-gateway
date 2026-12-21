@@ -10,6 +10,8 @@ from typing import Any, AsyncGenerator, Optional
 
 import httpx
 
+from app.common.protocol import sanitize_anthropic_tools
+from app.common.upstream_url import build_upstream_url
 from app.common.timer import Timer
 from app.config import get_settings
 from app.providers.base import ProviderClient, ProviderResponse
@@ -33,6 +35,24 @@ class OpenAIClient(ProviderClient):
         """Initialize client"""
         settings = get_settings()
         self.timeout = settings.HTTP_TIMEOUT
+
+    @staticmethod
+    def _sanitize_tools_for_anthropic_upstream(
+        body: dict[str, Any], target_model: str
+    ) -> dict[str, Any]:
+        """Strip top-level anyOf/oneOf/allOf from tools for Anthropic upstreams.
+
+        Some Anthropic backends are configured as OpenAI-protocol providers, so
+        the request reaches this client unconverted. Anthropic rejects tool
+        ``input_schema`` with top-level combinators, so clean them here when the
+        target model is a Claude model. No-op otherwise.
+        """
+        if not target_model or not target_model.lower().startswith("claude"):
+            return body
+        if not isinstance(body.get("tools"), list):
+            return body
+        body["tools"] = sanitize_anthropic_tools(body["tools"])
+        return body
     
     async def forward(
         self,
@@ -47,6 +67,7 @@ class OpenAIClient(ProviderClient):
         extra_headers: Optional[dict[str, str]] = None,
         extra_query_params: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> ProviderResponse:
         """
         Forward request to OpenAI-compatible provider
@@ -66,14 +87,11 @@ class OpenAIClient(ProviderClient):
             ProviderResponse: Provider response
         """
         # Prepare request
-        cleaned_base = base_url.rstrip('/')
-        cleaned_path = path
-        if cleaned_path.startswith('/v1/'):
-            cleaned_path = cleaned_path[3:]
-        elif cleaned_path == '/v1':
-            cleaned_path = ''
-        url = f"{cleaned_base}{cleaned_path}"
+        url = build_upstream_url(base_url, path)
         prepared_body = self._prepare_body(body, target_model)
+        prepared_body = self._sanitize_tools_for_anthropic_upstream(
+            prepared_body, target_model
+        )
         multipart = self._split_multipart_body(prepared_body)
         prepared_headers = self._prepare_headers(headers, api_key, extra_headers)
         prepared_files = None
@@ -114,7 +132,8 @@ class OpenAIClient(ProviderClient):
         
         try:
             proxy_url = proxy_config.get("all://") if proxy_config else None
-            async with httpx.AsyncClient(timeout=self.timeout, proxy=proxy_url) as client:
+            timeout = self._resolve_timeout(response_timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout, proxy=proxy_url) as client:
                 request_kwargs: dict[str, Any] = {
                     "method": method,
                     "url": url,
@@ -155,6 +174,7 @@ class OpenAIClient(ProviderClient):
             timer.stop()
             return ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,
@@ -189,13 +209,7 @@ class OpenAIClient(ProviderClient):
         """
         List available models from OpenAI-compatible provider
         """
-        cleaned_base = base_url.rstrip('/')
-        cleaned_path = "/v1/models"
-        if cleaned_path.startswith('/v1/'):
-            cleaned_path = cleaned_path[3:]
-        elif cleaned_path == '/v1':
-            cleaned_path = ''
-        url = f"{cleaned_base}{cleaned_path}"
+        url = build_upstream_url(base_url, "/v1/models")
         prepared_headers = self._prepare_headers({}, api_key, extra_headers)
 
         logger.debug(
@@ -237,6 +251,7 @@ class OpenAIClient(ProviderClient):
             timer.stop()
             return ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,
@@ -272,6 +287,7 @@ class OpenAIClient(ProviderClient):
         extra_headers: Optional[dict[str, str]] = None,
         extra_query_params: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> AsyncGenerator[tuple[bytes, ProviderResponse], None]:
         """
         Forward streaming request to OpenAI-compatible provider
@@ -290,14 +306,11 @@ class OpenAIClient(ProviderClient):
             tuple[bytes, ProviderResponse]: (Data chunk, Response info)
         """
         # Prepare request
-        cleaned_base = base_url.rstrip('/')
-        cleaned_path = path
-        if cleaned_path.startswith('/v1/'):
-            cleaned_path = cleaned_path[3:]
-        elif cleaned_path == '/v1':
-            cleaned_path = ''
-        url = f"{cleaned_base}{cleaned_path}"
+        url = build_upstream_url(base_url, path)
         prepared_body = self._prepare_body(body, target_model)
+        prepared_body = self._sanitize_tools_for_anthropic_upstream(
+            prepared_body, target_model
+        )
         multipart = self._split_multipart_body(prepared_body)
         prepared_headers = self._prepare_headers(headers, api_key, extra_headers)
         prepared_files = None
@@ -338,7 +351,8 @@ class OpenAIClient(ProviderClient):
         
         try:
             proxy_url = proxy_config.get("all://") if proxy_config else None
-            async with httpx.AsyncClient(timeout=self.timeout, proxy=proxy_url) as client:
+            timeout = self._resolve_timeout(response_timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout, proxy=proxy_url) as client:
                 stream_kwargs: dict[str, Any] = {
                     "method": method,
                     "url": url,
@@ -388,6 +402,7 @@ class OpenAIClient(ProviderClient):
             timer.stop()
             yield b"", ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,

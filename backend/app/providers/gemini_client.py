@@ -10,6 +10,7 @@ from typing import Any, AsyncGenerator, Optional
 
 import httpx
 
+from app.common.protocol import sanitize_gemini_request_body
 from app.common.timer import Timer
 from app.config import get_settings
 from app.providers.base import ProviderClient, ProviderResponse
@@ -37,6 +38,7 @@ class GeminiClient(ProviderClient):
             "x-api-key",
             "api-key",
             "x-goog-api-key",
+            "x-user-id",
             "content-length",
             "host",
             "content-type",
@@ -51,6 +53,10 @@ class GeminiClient(ProviderClient):
 
         if extra_headers:
             new_headers.update(extra_headers)
+
+        for key in list(new_headers.keys()):
+            if key.lower() == "x-user-id":
+                del new_headers[key]
 
         return new_headers
 
@@ -87,10 +93,12 @@ class GeminiClient(ProviderClient):
         response_mode: str = "parsed",
         extra_headers: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> ProviderResponse:
         url = self._build_url(base_url, path)
         prepared_headers = self._prepare_headers(headers, api_key, extra_headers)
         prepared_headers["Content-Type"] = "application/json"
+        body = sanitize_gemini_request_body(body)
 
         logger.debug(
             "Gemini Request: method=%s url=%s headers=%s body=%s",
@@ -104,7 +112,8 @@ class GeminiClient(ProviderClient):
 
         try:
             proxy_url = proxy_config.get("all://") if proxy_config else None
-            async with httpx.AsyncClient(timeout=self.timeout, proxy=proxy_url) as client:
+            timeout = self._resolve_timeout(response_timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout, proxy=proxy_url) as client:
                 response = await client.request(
                     method=method,
                     url=url,
@@ -137,6 +146,7 @@ class GeminiClient(ProviderClient):
             timer.stop()
             return ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,
@@ -212,6 +222,7 @@ class GeminiClient(ProviderClient):
             timer.stop()
             return ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,
@@ -246,10 +257,12 @@ class GeminiClient(ProviderClient):
         target_model: str,  # Gemini model is encoded in the URL path, not in body
         extra_headers: Optional[dict[str, str]] = None,
         proxy_config: Optional[dict[str, str]] = None,
+        response_timeout_seconds: Optional[int] = None,
     ) -> AsyncGenerator[tuple[bytes, ProviderResponse], None]:
         url = self._build_url(base_url, path)
         prepared_headers = self._prepare_headers(headers, api_key, extra_headers)
         prepared_headers["Content-Type"] = "application/json"
+        body = sanitize_gemini_request_body(body)
 
         logger.debug(
             "Gemini Stream Request: method=%s url=%s headers=%s body=%s",
@@ -264,7 +277,8 @@ class GeminiClient(ProviderClient):
 
         try:
             proxy_url = proxy_config.get("all://") if proxy_config else None
-            async with httpx.AsyncClient(timeout=self.timeout, proxy=proxy_url) as client:
+            timeout = self._resolve_timeout(response_timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout, proxy=proxy_url) as client:
                 async with client.stream(
                     method=method,
                     url=url,
@@ -305,6 +319,7 @@ class GeminiClient(ProviderClient):
             timer.stop()
             yield b"", ProviderResponse(
                 status_code=504,
+                interrupted=True,
                 error=f"Request timeout: {str(e)}",
                 first_byte_delay_ms=timer.first_byte_delay_ms,
                 total_time_ms=timer.total_time_ms,

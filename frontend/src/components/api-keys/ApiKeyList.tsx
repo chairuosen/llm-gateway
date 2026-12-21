@@ -5,6 +5,8 @@
 
 'use client';
 
+import { ShieldCheck } from 'lucide-react';
+
 import React, { useState } from 'react';
 import { useTranslations } from 'next-intl';
 import {
@@ -17,7 +19,7 @@ import {
 } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Pencil, Trash2, Copy, Check, Eye, EyeOff, Loader2, ShieldCheck } from 'lucide-react';
+import { Pencil, Trash2, Copy, Check, Eye, EyeOff, Loader2, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiKey } from '@/types';
 import { formatDateTime, getActiveStatus, formatUsdCompact } from '@/lib/utils';
@@ -199,9 +201,29 @@ export function ApiKeyList({
                 )}
               </TableCell>
               <TableCell>
-                <Badge className={status.className}>
-                  {apiKey.is_active ? t('list.status.active') : t('list.status.inactive')}
-                </Badge>
+                <div className="flex items-center gap-1.5">
+                  <Badge className={status.className}>
+                    {apiKey.is_active ? t('list.status.active') : t('list.status.inactive')}
+                  </Badge>
+                  {!apiKey.record_details && (
+                    <span
+                      className="inline-flex text-muted-foreground"
+                      title={t('list.detailsOff')}
+                    >
+                      <EyeOff className="h-3.5 w-3.5" suppressHydrationWarning />
+                    </span>
+                  )}
+                  {apiKey.is_mcp_admin && (
+                    <Badge
+                      variant="destructive"
+                      className="gap-1"
+                      title={t('list.mcpAdminTip')}
+                    >
+                      <ShieldAlert className="h-3 w-3" suppressHydrationWarning />
+                      {t('list.mcpAdmin')}
+                    </Badge>
+                  )}
+                </div>
               </TableCell>
               <TableCell className="text-muted-foreground">
                 {formatDateTime(apiKey.created_at)}

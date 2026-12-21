@@ -8,15 +8,35 @@ import { ProtocolType } from './provider';
 
 /** Selection Strategy Type */
 export type SelectionStrategy = 'round_robin' | 'cost_first' | 'priority';
-export type ModelType = 'chat' | 'speech' | 'transcription' | 'embedding' | 'images';
+export type ModelType = 'chat' | 'speech' | 'transcription' | 'embedding' | 'images' | 'alias' | 'jev';
+export type ModelListSortBy = 'requested_model_asc' | 'requested_model_desc';
+
+export interface LatencyRoutingConfig {
+  enabled: boolean;
+  ttft_threshold_ms: number;
+  min_samples: number;
+  breach_count: number;
+  penalty_weight_percent: number;
+  cooldown_seconds: number;
+  recovery_count: number;
+}
+
+export interface ModelAliasTarget {
+  requested_model: string;
+  model_type: Exclude<ModelType, 'alias'>;
+  is_active: boolean;
+}
 
 /** Model Mapping Entity */
 export interface ModelMapping {
   requested_model: string;            // Primary Key
   strategy: SelectionStrategy;        // Selection strategy
   model_type: ModelType;              // Model type
+  alias_target_model?: string | null; // Real model referenced by an alias
   capabilities?: Record<string, unknown>; // Capabilities description
   is_active: boolean;
+  disable_thinking: boolean;
+  latency_routing: LatencyRoutingConfig;
   // Pricing (USD per 1,000,000 tokens)
   input_price?: number | null;
   output_price?: number | null;
@@ -29,10 +49,12 @@ export interface ModelMapping {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   provider_count?: number;            // Associated provider count
   active_provider_count?: number;     // Associated active provider count
@@ -49,6 +71,27 @@ export interface ModelMappingProvider {
   provider_name: string;              // Obtained via join
   provider_protocol?: ProtocolType | null; // Obtained via join
   provider_is_active?: boolean | null; // Obtained via join
+  health_degraded?: boolean;           // Runtime soft-circuit state
+  health_sample_count?: number;
+  health_failure_count?: number;
+  health_failure_rate?: number;
+  resolved_billing_mode?: 'token_flat' | 'token_tiered' | 'per_request' | 'per_image' | 'inherit_model_default' | null;
+  resolved_input_price?: number | null;
+  resolved_output_price?: number | null;
+  resolved_per_request_price?: number | null;
+  resolved_per_image_price?: number | null;
+  resolved_tiered_pricing?: Array<{
+    max_input_tokens?: number | null;
+    input_price: number;
+    output_price: number;
+    cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
+    cached_output_price?: number | null;
+  }> | null;
+  resolved_cache_billing_enabled?: boolean | null;
+  resolved_cached_input_price?: number | null;
+  resolved_cache_creation_input_price?: number | null;
+  resolved_cached_output_price?: number | null;
   target_model_name: string;          // Target model name for this provider
   provider_rules?: RuleSet | null;    // Provider level rules
   // Provider override pricing (USD per 1,000,000 tokens)
@@ -66,14 +109,18 @@ export interface ModelMappingProvider {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   priority: number;
   weight: number;
   is_active: boolean;
+  /** Temporary pause window end (UTC ISO). Future value = temporarily paused (scheduled last). */
+  paused_until?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -83,8 +130,11 @@ export interface ModelMappingCreate {
   requested_model: string;
   strategy?: SelectionStrategy;
   model_type?: ModelType;
+  alias_target_model?: string | null;
   capabilities?: Record<string, unknown>;
   is_active?: boolean;
+  disable_thinking?: boolean;
+  latency_routing?: LatencyRoutingConfig;
   input_price?: number | null;
   output_price?: number | null;
   billing_mode?: 'token_flat' | 'token_tiered' | 'per_request' | 'per_image' | null;
@@ -95,10 +145,12 @@ export interface ModelMappingCreate {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
 }
 
@@ -106,8 +158,11 @@ export interface ModelMappingCreate {
 export interface ModelMappingUpdate {
   strategy?: SelectionStrategy;
   model_type?: ModelType;
+  alias_target_model?: string | null;
   capabilities?: Record<string, unknown>;
   is_active?: boolean;
+  disable_thinking?: boolean;
+  latency_routing?: LatencyRoutingConfig;
   input_price?: number | null;
   output_price?: number | null;
   billing_mode?: 'token_flat' | 'token_tiered' | 'per_request' | 'per_image' | null;
@@ -118,10 +173,12 @@ export interface ModelMappingUpdate {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
 }
 
@@ -141,10 +198,12 @@ export interface ModelMappingProviderCreate {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   priority?: number;
   weight?: number;
@@ -165,14 +224,18 @@ export interface ModelMappingProviderUpdate {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   priority?: number;
   weight?: number;
   is_active?: boolean;
+  /** Temporary pause window end (UTC ISO). Future = pause, explicit null = resume now. */
+  paused_until?: string | null;
 }
 
 /** Bulk upgrade provider mappings by provider + current target model name */
@@ -190,10 +253,12 @@ export interface ModelProviderBulkUpgradeRequest {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
 }
 
@@ -210,6 +275,7 @@ export interface ModelListParams {
   target_model_name?: string;
   model_type?: ModelType;
   strategy?: SelectionStrategy;
+  sort_by?: ModelListSortBy;
 }
 
 /** Model-Provider Mapping List Query Params */
@@ -236,10 +302,12 @@ export interface ModelProviderExport {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   priority?: number;
   weight?: number;
@@ -292,10 +360,12 @@ export interface ModelMatchProvider {
     input_price: number;
     output_price: number;
     cached_input_price?: number | null;
+    cache_creation_input_price?: number | null;
     cached_output_price?: number | null;
   }> | null;
   cache_billing_enabled?: boolean | null;
   cached_input_price?: number | null;
+  cache_creation_input_price?: number | null;
   cached_output_price?: number | null;
   model_input_price?: number | null;
   model_output_price?: number | null;
