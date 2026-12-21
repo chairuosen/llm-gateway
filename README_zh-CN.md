@@ -104,6 +104,8 @@ docker compose -f docker-compose.prod.yml up -d
 
 访问管理面板：**http://localhost:8000**
 
+在同一局域网的其他设备上，可通过 [管理面板](http://openclaw.lan:8000/) 或 [供应商管理](http://openclaw.lan:8000/providers) 访问本项目当前部署。
+
 ### Docker（单容器）
 
 使用 SQLite 进行简单部署：

@@ -103,6 +103,8 @@ docker compose -f docker-compose.prod.yml up -d
 
 Access the dashboard at **http://localhost:8000** (or the port you set in `LLM_GATEWAY_PORT`)
 
+For this LAN deployment, open the [dashboard](http://openclaw.lan:8000/) or [Providers](http://openclaw.lan:8000/providers) from another device on the same network.
+
 ### Docker (Single Container)
 
 Run with SQLite for simple deployments:

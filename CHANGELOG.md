@@ -7,6 +7,7 @@
 
 | 日期 | 类型 | 描述 | 详情 |
 |------|------|------|------|
+| 2026-12-22 | chore | 在中英文 README 中记录局域网管理地址 | [详情](docs/changes/2026-12-22-lan-access.md) |
 | 2026-12-22 | fix | 删除 Provider 时解除历史日志外键关联，保留日志并避免 500 | [详情](docs/changes/2026-12-22-provider-delete.md) |
 | 2026-12-22 | chore | 统一维护手册并补录分支历史 | [详情](docs/changes/2026-12-22-maintenance-guidelines.md) |
 | 2026-04-21 | revert | 撤销非流式请求强制走流式上游的改动 | [详情](docs/changes/2026-04-21-revert-forced-stream.md) |
