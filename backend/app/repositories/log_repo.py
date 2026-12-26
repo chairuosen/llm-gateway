@@ -7,6 +7,7 @@ Defines the data access interface for request logs.
 from abc import ABC, abstractmethod
 from typing import List, Tuple
 
+from app.common.time import SpendingWindows
 from app.domain.log import (
     RequestLogModel,
     RequestLogCreate,
@@ -200,7 +201,7 @@ class LogRepository(ABC):
 
     @abstractmethod
     async def get_api_key_period_costs(
-        self, api_key_ids: list[int]
+        self, api_key_ids: list[int], *, windows: SpendingWindows | None = None
     ) -> list[ApiKeyPeriodCosts]:
         """
         Get daily/weekly/monthly costs for given API Key IDs in a single query.

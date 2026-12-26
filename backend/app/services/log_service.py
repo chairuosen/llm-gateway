@@ -8,6 +8,7 @@ import logging
 from typing import Optional
 
 from app.common.errors import NotFoundError
+from app.common.time import SpendingWindows
 from app.domain.log import (
     ApiKeyMonthlyCost,
     ApiKeyPeriodCosts,
@@ -248,7 +249,7 @@ class LogService:
         return await self.repo.get_api_key_monthly_costs(api_key_ids)
 
     async def get_api_key_period_costs(
-        self, api_key_ids: list[int]
+        self, api_key_ids: list[int], *, windows: SpendingWindows | None = None
     ) -> list[ApiKeyPeriodCosts]:
         """Get daily/weekly/monthly costs for given API Key IDs."""
-        return await self.repo.get_api_key_period_costs(api_key_ids)
+        return await self.repo.get_api_key_period_costs(api_key_ids, windows=windows)

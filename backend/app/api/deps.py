@@ -262,30 +262,20 @@ async def get_current_api_key(
     token = x_api_key or authorization
     api_key = await service.authenticate(token or "")
 
-    # Check spending limits if any are configured
-    has_limit = (
-        api_key.daily_cost_limit is not None
-        or api_key.weekly_cost_limit is not None
-        or api_key.monthly_cost_limit is not None
+    limits = (
+        ("Daily", api_key.daily_cost_limit, "daily_cost"),
+        ("Weekly", api_key.weekly_cost_limit, "weekly_cost"),
+        ("Monthly", api_key.monthly_cost_limit, "monthly_cost"),
     )
-    if has_limit:
+    if any(limit is not None for _, limit, _ in limits):
         log_service = get_log_service(db)
-        period_costs_list = await log_service.get_api_key_period_costs([api_key.id])
-        costs = period_costs_list[0] if period_costs_list else None
-        if costs:
-            if api_key.daily_cost_limit is not None and costs.daily_cost >= api_key.daily_cost_limit:
+        (costs,) = await log_service.get_api_key_period_costs([api_key.id])
+        for label, limit, cost_field in limits:
+            if limit is not None and getattr(costs, cost_field) >= limit:
+                # Preserve the historical four places unless the limit needs more.
+                amount = f"{limit:.6f}" if round(limit, 4) != limit else f"{limit:.4f}"
                 raise AuthenticationError(
-                    message=f"[LLM-Gateway] Daily spending limit (${api_key.daily_cost_limit:.4f}) exceeded",
-                    code="spending_limit_exceeded",
-                )
-            if api_key.weekly_cost_limit is not None and costs.weekly_cost >= api_key.weekly_cost_limit:
-                raise AuthenticationError(
-                    message=f"[LLM-Gateway] Weekly spending limit (${api_key.weekly_cost_limit:.4f}) exceeded",
-                    code="spending_limit_exceeded",
-                )
-            if api_key.monthly_cost_limit is not None and costs.monthly_cost >= api_key.monthly_cost_limit:
-                raise AuthenticationError(
-                    message=f"[LLM-Gateway] Monthly spending limit (${api_key.monthly_cost_limit:.4f}) exceeded",
+                    message=f"[LLM-Gateway] {label} spending limit (${amount}) exceeded",
                     code="spending_limit_exceeded",
                 )
 

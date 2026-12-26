@@ -22,8 +22,17 @@ import { Badge } from '@/components/ui/badge';
 import { Pencil, Trash2, Copy, Check, Eye, EyeOff, Loader2, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiKey } from '@/types';
-import { formatDateTime, getActiveStatus, formatUsdCompact } from '@/lib/utils';
+import { formatDateTime, getActiveStatus } from '@/lib/utils';
 import { getRawKeyValue } from '@/lib/api/api-keys';
+
+const amountFormat = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 6,
+});
+
+function formatAmount(value: number | null | undefined) {
+  return value == null ? '—' : `$${amountFormat.format(value)}`;
+}
 
 interface ApiKeyListProps {
   /** API Key list data */
@@ -182,24 +191,17 @@ export function ApiKeyList({
                   )}
                 </div>
               </TableCell>
-              <TableCell className="font-mono text-sm">
-                <span>{formatUsdCompact(apiKey.daily_cost)}</span>
-                {apiKey.daily_cost_limit != null && (
-                  <span className="text-muted-foreground"> / {formatUsdCompact(apiKey.daily_cost_limit)}</span>
-                )}
-              </TableCell>
-              <TableCell className="font-mono text-sm">
-                <span>{formatUsdCompact(apiKey.weekly_cost)}</span>
-                {apiKey.weekly_cost_limit != null && (
-                  <span className="text-muted-foreground"> / {formatUsdCompact(apiKey.weekly_cost_limit)}</span>
-                )}
-              </TableCell>
-              <TableCell className="font-mono text-sm">
-                <span>{formatUsdCompact(apiKey.monthly_cost)}</span>
-                {apiKey.monthly_cost_limit != null && (
-                  <span className="text-muted-foreground"> / {formatUsdCompact(apiKey.monthly_cost_limit)}</span>
-                )}
-              </TableCell>
+              {(['daily', 'weekly', 'monthly'] as const).map(period => {
+                const limit = apiKey[`${period}_cost_limit`];
+                return (
+                  <TableCell key={period} className="font-mono text-sm tabular-nums">
+                    <span>{formatAmount(apiKey[`${period}_cost`])}</span>
+                    <span className="text-muted-foreground">
+                      {' / '}{limit == null ? t('form.limitPlaceholder') : formatAmount(limit)}
+                    </span>
+                  </TableCell>
+                );
+              })}
               <TableCell>
                 <div className="flex items-center gap-1.5">
                   <Badge className={status.className}>

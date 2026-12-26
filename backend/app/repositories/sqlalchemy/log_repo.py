@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import aliased, joinedload
 
-from app.common.time import ensure_utc, to_utc_naive, utc_now
+from app.common.time import SpendingWindows, ensure_utc, to_utc_naive, utc_now
 from app.db.models import RequestLog as RequestLogORM
 from app.db.models import RequestLogDetail as RequestLogDetailORM
 from app.domain.log import (
@@ -1330,7 +1330,7 @@ class SQLAlchemyLogRepository(LogRepository):
         ]
 
     async def get_api_key_period_costs(
-        self, api_key_ids: list[int]
+        self, api_key_ids: list[int], *, windows: SpendingWindows | None = None
     ) -> list[ApiKeyPeriodCosts]:
         """
         Get daily/weekly/monthly costs for the given API Key IDs in a single query.
@@ -1339,19 +1339,10 @@ class SQLAlchemyLogRepository(LogRepository):
         if not api_key_ids:
             return []
 
-        now = utc_now()
-        # Start of today (UTC)
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        # Start of this week (Monday, UTC)
-        week_start = (now - timedelta(days=now.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        # Start of this month (UTC)
-        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-        day_start_naive = to_utc_naive(day_start)
-        week_start_naive = to_utc_naive(week_start)
-        month_start_naive = to_utc_naive(month_start)
+        windows = windows or SpendingWindows.current()
+        day_start_naive = to_utc_naive(windows.day)
+        week_start_naive = to_utc_naive(windows.week)
+        month_start_naive = to_utc_naive(windows.month)
 
         daily_cost = func.coalesce(
             func.sum(
@@ -1391,6 +1382,7 @@ class SQLAlchemyLogRepository(LogRepository):
             .where(
                 and_(
                     RequestLogORM.request_time >= min(month_start_naive, week_start_naive),
+                    RequestLogORM.request_time < to_utc_naive(windows.next_day),
                     RequestLogORM.is_completed.is_(True),
                     RequestLogORM.api_key_id.in_(api_key_ids),
                 )

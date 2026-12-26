@@ -12,14 +12,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.routing import APIRouter
 from fastapi.staticfiles import StaticFiles
 
 from app.api.admin import api_keys_router, logs_router, models_router, providers_router
 from app.api.admin.backup import router as backup_router
 from app.api.auth import router as auth_router
+from app.api.kettu import QuotaPrivacyMiddleware, router as kettu_router
 from app.api.proxy import anthropic_router, jev_router, openai_router
 from app.common.admin_auth import is_admin_auth_enabled
 from app.common.errors import AppError
@@ -164,7 +167,21 @@ if settings.COMMERCIAL_ENABLED:
 if settings.PROXY_REDIS_RUNTIME:
     from app.services.redis_runtime import RuntimeBoundaryMiddleware
     app.add_middleware(RuntimeBoundaryMiddleware)
+app.add_middleware(QuotaPrivacyMiddleware)
 logger.info(f"Rate limiting enabled: {settings.RATE_LIMIT_ENABLED}")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> Response:
+    # FastAPI echoes invalid inputs by default. Non-finite amounts cannot be
+    # encoded as JSON, and a failed key edit must not echo the submitted data.
+    if request.method == "PUT" and request.url.path.startswith("/api/admin/api-keys/"):
+        detail = [
+            {"loc": err["loc"], "type": err["type"], "msg": err["msg"]}
+            for err in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": detail})
+    return await request_validation_exception_handler(request, exc)
 
 
 # Global Exception Handler
@@ -261,6 +278,7 @@ if settings.COMMERCIAL_ENABLED:
     from app.api.proxy.credits import router as credits_router
     app.include_router(credits_router)
 
+app.include_router(kettu_router)
 app.include_router(openai_router)
 app.include_router(anthropic_router)
 app.include_router(jev_router)

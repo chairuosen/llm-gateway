@@ -6,6 +6,7 @@ Defines API Key related Data Transfer Objects (DTOs).
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -46,9 +47,9 @@ class ApiKeyCreate(ApiKeyBase):
 
 class ApiKeyUpdate(BaseModel):
     """Update API Key Request Model"""
-    daily_cost_limit: Optional[float] = Field(None, ge=0, description="Daily spending limit (USD), None = no limit")
-    weekly_cost_limit: Optional[float] = Field(None, ge=0, description="Weekly spending limit (USD), None = no limit")
-    monthly_cost_limit: Optional[float] = Field(None, ge=0, description="Monthly spending limit (USD), None = no limit")
+    daily_cost_limit: Optional[float] = Field(None, ge=0, le=9999.999999)
+    weekly_cost_limit: Optional[float] = Field(None, ge=0, le=9999.999999)
+    monthly_cost_limit: Optional[float] = Field(None, ge=0, le=9999.999999)
     allowed_models: Optional[list[str]] = Field(None, description="Allowed model names, None = no restriction")
 
     key_name: Optional[str] = Field(None, min_length=1, max_length=100)
@@ -64,12 +65,29 @@ class ApiKeyUpdate(BaseModel):
         ),
     )
 
+    @field_validator("daily_cost_limit", "weekly_cost_limit", "monthly_cost_limit", mode="before")
+    @classmethod
+    def validate_cost_limit(cls, value: object) -> float | None:
+        """Fit NUMERIC(10, 6) without silently rounding or coercing booleans."""
+        if value is None:
+            return None
+        if isinstance(value, str) and not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,6})?", value):
+            raise ValueError("Expected a decimal amount")
+        if type(value) not in (int, float, str, Decimal):
+            raise ValueError("Expected a numeric limit")
+        amount = Decimal(str(value))
+        if not amount.is_finite() or not 0 <= amount <= Decimal("9999.999999"):
+            raise ValueError("Limit outside supported range")
+        if amount != amount.quantize(Decimal("0.000001")):
+            raise ValueError("At most six decimal places allowed")
+        return float(amount)
+
 
 class ApiKeyModel(ApiKeyBase):
     """API Key Complete Model"""
-    daily_cost_limit: Optional[float] = Field(None, description="Daily spending limit (USD)")
-    weekly_cost_limit: Optional[float] = Field(None, description="Weekly spending limit (USD)")
-    monthly_cost_limit: Optional[float] = Field(None, description="Monthly spending limit (USD)")
+    daily_cost_limit: Optional[float] = Field(None, description="Daily spending limit (gateway units)")
+    weekly_cost_limit: Optional[float] = Field(None, description="Weekly spending limit (gateway units)")
+    monthly_cost_limit: Optional[float] = Field(None, description="Monthly spending limit (gateway units)")
     allowed_models: Optional[list[str]] = Field(None, description="Allowed model names, None = no restriction")
 
     id: int = Field(..., description="API Key ID")
@@ -89,9 +107,9 @@ class ApiKeyModel(ApiKeyBase):
 
 class ApiKeyResponse(ApiKeyBase):
     """API Key Response Model (key_value sanitized)"""
-    daily_cost_limit: Optional[float] = Field(None, description="Daily spending limit (USD)")
-    weekly_cost_limit: Optional[float] = Field(None, description="Weekly spending limit (USD)")
-    monthly_cost_limit: Optional[float] = Field(None, description="Monthly spending limit (USD)")
+    daily_cost_limit: Optional[float] = Field(None, description="Daily spending limit (gateway units)")
+    weekly_cost_limit: Optional[float] = Field(None, description="Weekly spending limit (gateway units)")
+    monthly_cost_limit: Optional[float] = Field(None, description="Monthly spending limit (gateway units)")
     allowed_models: Optional[list[str]] = Field(None, description="Allowed model names, None = no restriction")
 
     id: int = Field(..., description="API Key ID")

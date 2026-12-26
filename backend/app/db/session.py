@@ -24,6 +24,7 @@ settings = get_settings()
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
+    hide_parameters=True,  # Authentication queries bind raw credentials.
     # SQLite specific configuration
     connect_args={"check_same_thread": False}
     if settings.DATABASE_TYPE == "sqlite"

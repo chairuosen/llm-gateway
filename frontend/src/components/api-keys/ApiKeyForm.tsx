@@ -135,12 +135,8 @@ export function ApiKeyForm({
     setCopied(false);
   }, [apiKey, reset, open]);
 
-  // Parse optional limit value: empty string → null, otherwise number
-  const parseLimit = (v: string): number | null => {
-    if (v === '' || v === undefined) return null;
-    const n = parseFloat(v);
-    return isNaN(n) ? null : n;
-  };
+  // Keep invalid text visible. Only a genuinely empty field clears a limit.
+  const parseLimit = (value: string) => value === '' ? null : Number(value);
 
   // Toggle model selection
   const toggleModel = (modelName: string) => {
@@ -341,63 +337,37 @@ export function ApiKeyForm({
           {isEdit && (
             <div className="space-y-3">
               <p className="text-sm font-medium">{t('form.spendingLimitsLabel')}</p>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="space-y-1">
-                  <Label htmlFor="daily_cost_limit" className="text-xs text-muted-foreground">
-                    {t('form.dailyLimitLabel')}
-                  </Label>
-                  <Input
-                    id="daily_cost_limit"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder={t('form.limitPlaceholder')}
-                    {...register('daily_cost_limit', {
-                      validate: (v) => v === '' || (!isNaN(parseFloat(v)) && parseFloat(v) >= 0) || t('form.limitInvalid'),
-                    })}
-                  />
-                  {errors.daily_cost_limit && (
-                    <p className="text-xs text-destructive">{errors.daily_cost_limit.message}</p>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="weekly_cost_limit" className="text-xs text-muted-foreground">
-                    {t('form.weeklyLimitLabel')}
-                  </Label>
-                  <Input
-                    id="weekly_cost_limit"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder={t('form.limitPlaceholder')}
-                    {...register('weekly_cost_limit', {
-                      validate: (v) => v === '' || (!isNaN(parseFloat(v)) && parseFloat(v) >= 0) || t('form.limitInvalid'),
-                    })}
-                  />
-                  {errors.weekly_cost_limit && (
-                    <p className="text-xs text-destructive">{errors.weekly_cost_limit.message}</p>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="monthly_cost_limit" className="text-xs text-muted-foreground">
-                    {t('form.monthlyLimitLabel')}
-                  </Label>
-                  <Input
-                    id="monthly_cost_limit"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder={t('form.limitPlaceholder')}
-                    {...register('monthly_cost_limit', {
-                      validate: (v) => v === '' || (!isNaN(parseFloat(v)) && parseFloat(v) >= 0) || t('form.limitInvalid'),
-                    })}
-                  />
-                  {errors.monthly_cost_limit && (
-                    <p className="text-xs text-destructive">{errors.monthly_cost_limit.message}</p>
-                  )}
-                </div>
+              <div className="grid gap-2 sm:grid-cols-3">
+                {(['daily', 'weekly', 'monthly'] as const).map(period => {
+                  const field = `${period}_cost_limit` as const;
+                  return (
+                    <div key={period} className="space-y-1">
+                      <Label htmlFor={field} className="text-xs text-muted-foreground">
+                        {t(`form.${period}LimitLabel`)}
+                      </Label>
+                      <Input
+                        id={field}
+                        type="text"
+                        inputMode="decimal"
+                        placeholder={t('form.limitPlaceholder')}
+                        aria-invalid={!!errors[field]}
+                        aria-describedby={errors[field] ? `${field}-error` : undefined}
+                        {...register(field, {
+                          validate: value => value === '' ||
+                            (/^\d+(?:\.\d{1,6})?$/.test(value) && Number(value) <= 9999.999999) ||
+                            t('form.limitInvalid'),
+                        })}
+                      />
+                      {errors[field] && (
+                        <p id={`${field}-error`} role="alert" className="text-xs text-destructive">
+                          {errors[field].message}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-              <p className="text-xs text-muted-foreground">{t('form.limitHint')}</p>
+              <DialogDescription className="text-xs">{t('form.limitHint')}</DialogDescription>
             </div>
           )}
 
@@ -450,9 +420,7 @@ export function ApiKeyForm({
           )}
 
           {!isEdit && (
-            <p className="text-sm text-muted-foreground">
-              {t('form.autoGenerateHint')}
-            </p>
+            <DialogDescription>{t('form.autoGenerateHint')}</DialogDescription>
           )}
 
           <DialogFooter>

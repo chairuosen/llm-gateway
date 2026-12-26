@@ -226,6 +226,14 @@ class ApiKeyService:
         await self.repo.delete(id)
     
     async def authenticate(self, key_value: str) -> ApiKeyModel:
+        api_key = await self.verify_identity(key_value)
+        try:
+            await self._write_last_used(api_key.id, utc_now())
+        except Exception:
+            pass
+        return api_key
+
+    async def verify_identity(self, key_value: str) -> ApiKeyModel:
         """
         Authenticate API Key
         
@@ -280,12 +288,6 @@ class ApiKeyService:
                 code="api_key_disabled",
             )
 
-        # Update last used time
-        try:
-            await self._write_last_used(api_key.id, utc_now())
-        except Exception:
-            pass
-        
         return api_key
     
     def _to_response(self, api_key: ApiKeyModel) -> ApiKeyResponse:
