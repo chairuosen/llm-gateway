@@ -148,6 +148,20 @@ const RETRY_TIMEOUT_MS = 5 * 60 * 1000;
 
 const MAX_DEBUG_FIELD_LENGTH = 200;
 
+function getErrorBody(log: RequestLogDetail): string {
+  const status = log.response_status;
+  const failed = status == null ? !!log.error_info?.trim() : status >= 400 && status < 600;
+  if (!failed || log.detail_available === false) return "";
+
+  const upstream = log.upstream_response_body;
+  if (typeof upstream === "string" && upstream.trim()) return upstream;
+
+  const body: unknown = log.response_body;
+  if (body == null) return "";
+  if (typeof body === "string") return body.trim() ? body : "";
+  return JSON.stringify(body);
+}
+
 function truncateDebugValue(value: unknown): unknown {
   if (typeof value === "string") {
     if (value.length <= MAX_DEBUG_FIELD_LENGTH) return value;
@@ -694,6 +708,8 @@ export function LogDetail({ log }: LogDetailProps) {
 
   if (!log) return null;
 
+  const errorSummary = log.error_info?.trim() ? log.error_info : "";
+  const errorBody = getErrorBody(log);
   const detailExpired = log.detail_available === false;
   // Whether any heavy payload (bodies/headers) is present. When an API Key has
   // detail logging disabled, all of these are empty, so we hide the payload card
@@ -1241,23 +1257,30 @@ export function LogDetail({ log }: LogDetailProps) {
         </Card>
       )}
 
-      {log.error_info && (
-        <Card className="border-red-200 bg-red-50/50">
+      {(errorSummary || errorBody) && (
+        <Card className="min-w-0 border-red-200 bg-red-50/50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">
           <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base text-red-700">
+            <CardTitle className="flex items-center gap-2 text-base">
               <AlertCircle className="h-4 w-4" suppressHydrationWarning />
               {t("detail.error")}
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
-            <div className="break-words font-mono text-sm text-red-700">
-              {log.error_info}
+            <div
+              role="region"
+              aria-label={t("detail.error")}
+              className="max-h-80 space-y-2 overflow-auto whitespace-pre-wrap font-mono text-sm [overflow-wrap:anywhere]"
+            >
+              {errorSummary && errorSummary.trim() !== errorBody.trim() && (
+                <div>{errorSummary}</div>
+              )}
+              {errorBody && <div>{errorBody}</div>}
             </div>
           </CardContent>
         </Card>
       )}
 
-      {!hasPayloadDetail && !detailExpired && (
+      {!hasPayloadDetail && !errorBody && !detailExpired && (
         <Card>
           <CardContent className="flex items-start gap-3 p-4 text-sm text-muted-foreground">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" suppressHydrationWarning />
