@@ -4,6 +4,7 @@ Model Repository SQLAlchemy Implementation
 Provides concrete database operation implementation for Model Mappings and Model-Provider Mappings.
 """
 
+import logging
 from typing import Optional
 
 from sqlalchemy import and_, exists, func, select, delete, or_
@@ -31,6 +32,9 @@ from app.domain.model import (
     ModelAliasTarget,
 )
 from app.repositories.model_repo import ModelRepository
+
+
+logger = logging.getLogger(__name__)
 
 
 class SQLAlchemyModelRepository(ModelRepository):
@@ -193,6 +197,7 @@ class SQLAlchemyModelRepository(ModelRepository):
                 if column.key not in {"id", "requested_model", "created_at", "updated_at"}
             }
 
+        stage = "read"
         try:
             # A single SELECT snapshots the parent and all children, including disabled ones.
             query = (
@@ -209,6 +214,7 @@ class SQLAlchemyModelRepository(ModelRepository):
             if source.model_type == "alias" and source.providers:
                 raise ValidationError(message="Alias has mappings", code="alias_provider_not_allowed")
 
+            stage = "prepare"
             clone = ModelMappingORM(requested_model=new_name, **settings(source))
             # New IDs must preserve the original tie-break order within equal priorities.
             for row in sorted(source.providers, key=lambda item: item.id):
@@ -217,6 +223,7 @@ class SQLAlchemyModelRepository(ModelRepository):
                 if not is_model_type_protocol_compatible(source.model_type, row.provider.protocol):
                     raise ValidationError(message="Incompatible provider", code="model_protocol_mismatch")
                 clone.providers.append(ModelMappingProviderORM(**settings(row)))
+            stage = "commit"
             self.session.add(clone)
             await self._commit_with_alias_integrity("create")
         except IntegrityError as exc:
@@ -224,13 +231,15 @@ class SQLAlchemyModelRepository(ModelRepository):
             # The destination can be created after the service's existence check.
             if await self.session.get(ModelMappingORM, new_name) is not None:
                 raise ConflictError(message="Model already exists", code="duplicate_model") from exc
-            raise InternalError(message="Model copy failed") from exc
+            logger.error("Model copy failed stage=%s type=%s", stage, type(exc).__name__)
+            raise InternalError(message="Model copy failed") from None
         except AppError:
             await self.session.rollback()
             raise
         except Exception as exc:
             await self.session.rollback()
-            raise InternalError(message="Model copy failed") from exc
+            logger.error("Model copy failed stage=%s type=%s", stage, type(exc).__name__)
+            raise InternalError(message="Model copy failed") from None
 
     async def get_mapping(self, requested_model: str) -> Optional[ModelMapping]:
         """Get Model Mapping by requested model name"""

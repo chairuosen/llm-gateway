@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -89,7 +89,15 @@ async def test_copy_all_fields_and_runtime(client, db_session, async_engine):
     assert [r["provider_id"] for r in snapshot["mappings"]["org/b"]] == [2, 3, 1]
 
 
-async def test_second_insert_failure_rolls_back(client, db_session):
+@pytest.fixture
+def copy_logger(monkeypatch):
+    # The full suite configures non-propagating app loggers. Inspect the call itself.
+    logger = Mock()
+    monkeypatch.setattr("app.repositories.sqlalchemy.model_repo.logger", logger)
+    return logger
+
+
+async def test_second_insert_failure_rolls_back(client, db_session, copy_logger):
     await seed(db_session)
     await db_session.execute(text("""
         CREATE TRIGGER reject_mapping BEFORE INSERT ON model_mapping_providers
@@ -99,9 +107,25 @@ async def test_second_insert_failure_rolls_back(client, db_session):
     await db_session.commit()
     response = await client.post(URL, json=BODY)
     assert response.status_code == 500 and "synthetic failure" not in response.text
+    copy_logger.error.assert_called_once_with(
+        "Model copy failed stage=%s type=%s", "commit", "IntegrityError"
+    )
     assert await db_session.get(Model, "org/b") is None
     assert not await rows(db_session, "org/b")
     assert len(await rows(db_session, "org/a")) == 3
+
+
+async def test_unexpected_error_is_redacted(client, db_session, monkeypatch, copy_logger):
+    await seed(db_session)
+    monkeypatch.setattr(db_session, "commit", AsyncMock(side_effect=RuntimeError("synthetic detail")))
+    response = await client.post(URL, json=BODY)
+    assert response.status_code == 500
+    assert "synthetic detail" not in response.text
+    copy_logger.error.assert_called_once_with(
+        "Model copy failed stage=%s type=%s", "commit", "RuntimeError"
+    )
+    assert await db_session.get(Model, "org/b") is None
+    assert not await rows(db_session, "org/b")
 
 
 async def test_alias_preserves_reference_only(client, db_session):

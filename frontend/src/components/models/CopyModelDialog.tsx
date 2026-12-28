@@ -16,7 +16,7 @@ import { getApiErrorMessage } from '@/lib/api/error';
 interface CopyModelDialogProps {
   source: string;
   onClose: () => void;
-  onCopied?: (newName: string) => void;
+  onCopied: (newName: string) => void;
 }
 
 export function CopyModelDialog({ source, onClose, onCopied }: CopyModelDialogProps) {
@@ -46,7 +46,12 @@ export function CopyModelDialog({ source, onClose, onCopied }: CopyModelDialogPr
     void queryClient.invalidateQueries({ queryKey: ['models', 'list'], refetchType: 'none' });
     void queryClient.invalidateQueries({ queryKey: ['models', 'alias-targets'] });
     void queryClient.invalidateQueries({ queryKey: ['model-providers'] });
-    onCopied?.(newName);
+    // A previously deleted model may have used this name within the cache lifetime.
+    const params = { requested_model: newName };
+    for (const key of [['detail', newName], ['match', newName], ['stats', params], ['provider-stats', params]]) {
+      queryClient.removeQueries({ queryKey: ['models', ...key], exact: true });
+    }
+    onCopied(newName);
     onClose();
   };
 

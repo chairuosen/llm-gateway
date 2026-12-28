@@ -440,21 +440,16 @@ function ModelsContent() {
           source={copySource}
           onClose={() => setCopySource(null)}
           onCopied={(newName) => {
-            // A different page, name sort or filter may hide the new row.
-            const nextFilters: ModelFiltersState = {
-              requested_model: newName,
-              target_model_name: '',
-              model_type: 'all',
-              strategy: 'all',
-              is_active: 'all',
-            };
-            if (page === 1 && !sortBy && areFiltersEqual(filters, nextFilters)) {
+            // A copy keeps the source configuration, but its name may no longer match.
+            const search = filters.requested_model ?? '';
+            const matches = newName.toLowerCase().includes(search.toLowerCase());
+            if (page === 1 && !sortBy && matches) {
               void refetch();
               return;
             }
             setPage(1);
             setSortBy(undefined);
-            setFilters(nextFilters);
+            if (!matches) setFilters({ ...filters, requested_model: '' });
           }}
         />
       )}

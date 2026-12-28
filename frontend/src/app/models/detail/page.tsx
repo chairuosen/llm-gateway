@@ -8,7 +8,7 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { reorderProviders } from '@/lib/modelActions';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -149,8 +149,8 @@ function ModelDetailContent() {
   const t = useTranslations('models');
   const tCommon = useTranslations('common');
   const searchParams = useSearchParams();
-  const requestedModelParam = searchParams.get('model');
-  const requestedModel = requestedModelParam ? decodeURIComponent(requestedModelParam) : '';
+  const router = useRouter();
+  const requestedModel = searchParams.get('model') ?? '';
   const returnTo = useMemo(
     () => normalizeReturnTo(searchParams.get('returnTo'), '/models'),
     [searchParams]
@@ -897,7 +897,11 @@ function ModelDetailContent() {
       />
 
       {copyDialogOpen && (
-        <CopyModelDialog source={model.requested_model} onClose={() => setCopyDialogOpen(false)} />
+        <CopyModelDialog
+          source={model.requested_model}
+          onClose={() => setCopyDialogOpen(false)}
+          onCopied={(name) => router.push(`/models/detail?model=${encodeURIComponent(name)}`)}
+        />
       )}
     </div>
   );
