@@ -97,6 +97,16 @@ class ModelService:
         mapping = await self.model_repo.create_mapping(data)
         return await self._to_mapping_response(mapping)
     
+    async def copy_mapping(self, source_model: str, new_name: str) -> None:
+        source = await self.model_repo.get_mapping(source_model)
+        if source is None:
+            raise NotFoundError(message="Source model not found", code="model_not_found")
+        if await self.model_repo.get_mapping(new_name):
+            raise ConflictError(message="Model already exists", code="duplicate_model")
+        if source.model_type == "alias":
+            await self._validate_alias_target(new_name, source.alias_target_model)
+        await self.model_repo.copy_mapping(source_model, new_name)
+
     async def get_mapping(self, requested_model: str) -> ModelMappingResponse:
         """
         Get Model Mapping details (including provider configuration)

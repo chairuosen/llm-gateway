@@ -30,6 +30,10 @@ class ModelRepository(ABC):
         pass
     
     @abstractmethod
+    async def copy_mapping(self, source_model: str, new_name: str) -> None:
+        """Copy the stored model and all its own mappings in one transaction."""
+
+    @abstractmethod
     async def get_mapping(self, requested_model: str) -> Optional[ModelMapping]:
         """Get Model Mapping"""
         pass

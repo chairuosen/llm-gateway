@@ -75,6 +75,21 @@ class ModelMappingBase(BaseModel):
     )
 
 
+class ModelCopyRequest(BaseModel):
+    """The source is the exact model primary key, never a provider mapping ID."""
+
+    model_config = ConfigDict(extra="forbid")
+    source_model: str = Field(min_length=1, max_length=100, pattern=r"\S")
+    new_name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def validate_names(self) -> "ModelCopyRequest":
+        self.new_name = self.new_name.strip()
+        if self.source_model == self.new_name:
+            raise ValueError("Choose a different model name")
+        return self
+
+
 class ModelMappingCreate(ModelMappingBase):
     """Create Model Mapping Request Model"""
 

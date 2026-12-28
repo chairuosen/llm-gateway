@@ -6,9 +6,9 @@
 'use client';
 
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
-import { copyModelData, reorderProviders } from '@/lib/modelActions';
+import { reorderProviders } from '@/lib/modelActions';
 import Link from 'next/link';
-import { useSearchParams, useRouter } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -47,22 +47,12 @@ import {
 } from '@/components/models';
 import { ConfirmDialog, LoadingSpinner, ErrorState } from '@/components/common';
 import { updateModelProvider as updateModelProviderApi } from '@/lib/api';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-  DialogDescription,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { CopyModelDialog } from '@/components/models/CopyModelDialog';
 import {
   useModel,
   useModelStats,
   useModelProviderStats,
   useProviderNames,
-  useCreateModel,
   useCreateModelProvider,
   useUpdateModelProvider,
   useDeleteModelProvider,
@@ -158,7 +148,6 @@ export default function ModelDetailPage() {
 function ModelDetailContent() {
   const t = useTranslations('models');
   const tCommon = useTranslations('common');
-  const router = useRouter();
   const searchParams = useSearchParams();
   const requestedModelParam = searchParams.get('model');
   const requestedModel = requestedModelParam ? decodeURIComponent(requestedModelParam) : '';
@@ -200,8 +189,6 @@ function ModelDetailContent() {
     useSensor(PointerSensor),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
-
-  const createModelMutation = useCreateModel();
 
   // Sync ordered providers when model data loads
   useEffect(() => {
@@ -334,36 +321,7 @@ function ModelDetailContent() {
     }
   };
 
-  const [copying, setCopying] = useState(false);
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
-  const [copyName, setCopyName] = useState('');
-  const handleCopyModel = () => {
-    if (!model) return;
-    setCopyName(`${model.requested_model}_copy`);
-    setCopyDialogOpen(true);
-  };
-  const handleConfirmCopy = async () => {
-    if (!model || !copyName.trim()) return;
-    setCopying(true);
-    try {
-      const newName = copyName.trim();
-      const copy = copyModelData(model, newName);
-      await createModelMutation.mutateAsync(copy.model);
-      for (const { name, data } of copy.providers) {
-        try {
-          await createMutation.mutateAsync(data);
-        } catch {
-          toast.error(t('detail.copyProviderFailed', { name }));
-        }
-      }
-      setCopyDialogOpen(false);
-      router.push(`/models/detail?model=${encodeURIComponent(newName)}`);
-    } catch {
-      // Errors surfaced via mutation onError toast
-    } finally {
-      setCopying(false);
-    }
-  };
 
   const getStrategyLabel = (strategy: SelectionStrategy) => {
     switch (strategy) {
@@ -445,7 +403,7 @@ function ModelDetailContent() {
         <Button
           variant="outline"
           size="sm"
-          onClick={handleCopyModel}
+          onClick={() => setCopyDialogOpen(true)}
           className="ml-auto"
         >
           <CopyIcon className="mr-2 h-4 w-4" suppressHydrationWarning />
@@ -938,33 +896,9 @@ function ModelDetailContent() {
         loading={deleteMutation.isPending}
       />
 
-      <Dialog open={copyDialogOpen} onOpenChange={setCopyDialogOpen}>
-        <DialogContent className="sm:max-w-[400px]">
-          <DialogHeader>
-            <DialogTitle>{t('actions.copyModel')}</DialogTitle>
-            <DialogDescription>{t('detail.copyModelDescription')}</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2">
-            <Label>{t('form.requestedModelLabel')}</Label>
-            <Input
-              value={copyName}
-              onChange={(e) => setCopyName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleConfirmCopy();
-              }}
-              autoFocus
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setCopyDialogOpen(false)} disabled={copying}>
-              {tCommon('cancel')}
-            </Button>
-            <Button onClick={handleConfirmCopy} disabled={copying || !copyName.trim()}>
-              {copying ? t('actions.copying') : tCommon('save')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {copyDialogOpen && (
+        <CopyModelDialog source={model.requested_model} onClose={() => setCopyDialogOpen(false)} />
+      )}
     </div>
   );
 }

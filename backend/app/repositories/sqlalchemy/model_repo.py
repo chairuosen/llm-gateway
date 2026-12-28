@@ -9,9 +9,10 @@ from typing import Optional
 from sqlalchemy import and_, exists, func, select, delete, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
-from app.common.errors import ConflictError, ValidationError
+from app.common.errors import AppError, ConflictError, InternalError, NotFoundError, ValidationError
+from app.common.provider_protocols import is_model_type_protocol_compatible
 from app.common.time import ensure_utc, to_utc_naive, utc_now
 from app.db.models import (
     ModelMapping as ModelMappingORM,
@@ -183,6 +184,54 @@ class SQLAlchemyModelRepository(ModelRepository):
         await self.session.refresh(entity)
         return self._mapping_to_domain(entity)
     
+    async def copy_mapping(self, source_model: str, new_name: str) -> None:
+        def settings(row: ModelMappingORM | ModelMappingProviderORM) -> dict:
+            # Copy raw mapped columns, never resolved prices or legacy migration columns.
+            return {
+                column.key: getattr(row, column.key)
+                for column in row.__table__.columns
+                if column.key not in {"id", "requested_model", "created_at", "updated_at"}
+            }
+
+        try:
+            # A single SELECT snapshots the parent and all children, including disabled ones.
+            query = (
+                select(ModelMappingORM)
+                .where(ModelMappingORM.requested_model == source_model)
+                .options(joinedload(ModelMappingORM.providers)
+                         .joinedload(ModelMappingProviderORM.provider)
+                         .load_only(ServiceProvider.protocol))
+                .execution_options(populate_existing=True)
+            )
+            source = (await self.session.execute(query)).unique().scalar_one_or_none()
+            if source is None:
+                raise NotFoundError(message="Source model not found", code="model_not_found")
+            if source.model_type == "alias" and source.providers:
+                raise ValidationError(message="Alias has mappings", code="alias_provider_not_allowed")
+
+            clone = ModelMappingORM(requested_model=new_name, **settings(source))
+            # New IDs must preserve the original tie-break order within equal priorities.
+            for row in sorted(source.providers, key=lambda item: item.id):
+                if row.provider is None:
+                    raise NotFoundError(message="Provider not found", code="provider_not_found")
+                if not is_model_type_protocol_compatible(source.model_type, row.provider.protocol):
+                    raise ValidationError(message="Incompatible provider", code="model_protocol_mismatch")
+                clone.providers.append(ModelMappingProviderORM(**settings(row)))
+            self.session.add(clone)
+            await self._commit_with_alias_integrity("create")
+        except IntegrityError as exc:
+            await self.session.rollback()
+            # The destination can be created after the service's existence check.
+            if await self.session.get(ModelMappingORM, new_name) is not None:
+                raise ConflictError(message="Model already exists", code="duplicate_model") from exc
+            raise InternalError(message="Model copy failed") from exc
+        except AppError:
+            await self.session.rollback()
+            raise
+        except Exception as exc:
+            await self.session.rollback()
+            raise InternalError(message="Model copy failed") from exc
+
     async def get_mapping(self, requested_model: str) -> Optional[ModelMapping]:
         """Get Model Mapping by requested model name"""
         result = await self.session.execute(

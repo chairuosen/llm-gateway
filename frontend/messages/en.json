@@ -574,7 +574,8 @@
       "cbClosed": "Normal",
       "cbClosedTooltip": "Click to ban this provider",
       "reorderFailed": "Reorder failed, please try again",
-      "copyProviderFailed": "Could not copy provider {name}",
+      "copyFailed": "Could not copy model",
+      "copySuccess": "Copied as {name}",
       "copyModelDescription": "Enter new model name. All configurations and providers will be copied."
     },
     "providerForm": {

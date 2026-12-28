@@ -30,6 +30,7 @@ from app.common.provider_protocols import (
 from app.common.stream_usage import SSEDecoder, StreamUsageAccumulator
 from app.domain.log import ModelProviderStats, ModelStats
 from app.domain.model import (
+    ModelCopyRequest,
     ModelExport,
     ModelMappingCreate,
     ModelProviderBulkUpgradeRequest,
@@ -589,6 +590,15 @@ async def test_model(
         )
     except AppError as e:
         return JSONResponse(content=e.to_dict(), status_code=e.status_code)
+
+
+@router.post("/models/copy")
+async def copy_model(data: ModelCopyRequest, service: ModelServiceDep):
+    try:
+        await service.copy_mapping(data.source_model, data.new_name)
+        return {"success": True}
+    except AppError as exc:
+        return JSONResponse(content=exc.to_dict(), status_code=exc.status_code)
 
 
 @router.post(

@@ -5,6 +5,7 @@
 
 'use client';
 
+import { CopyModelDialog } from '@/components/models/CopyModelDialog';
 import React, { useState, useRef, useCallback, useEffect, useMemo, Suspense } from 'react';
 import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
@@ -95,6 +96,7 @@ function ModelsContent() {
   // Delete confirmation dialog state
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingModel, setDeletingModel] = useState<ModelMapping | null>(null);
+  const [copySource, setCopySource] = useState<string | null>(null);
   const [testDialogOpen, setTestDialogOpen] = useState(false);
   const [testingModel, setTestingModel] = useState<ModelMapping | null>(null);
 
@@ -389,6 +391,7 @@ function ModelsContent() {
                 onEdit={handleEdit}
                 onDelete={handleDelete}
                 onTest={handleTest}
+                onCopy={setCopySource}
                 returnTo={returnTo}
               />
               <Pagination
@@ -431,6 +434,30 @@ function ModelsContent() {
         destructive
         loading={deleteMutation.isPending}
       />
+
+      {copySource !== null && (
+        <CopyModelDialog
+          source={copySource}
+          onClose={() => setCopySource(null)}
+          onCopied={(newName) => {
+            // A different page, name sort or filter may hide the new row.
+            const nextFilters: ModelFiltersState = {
+              requested_model: newName,
+              target_model_name: '',
+              model_type: 'all',
+              strategy: 'all',
+              is_active: 'all',
+            };
+            if (page === 1 && !sortBy && areFiltersEqual(filters, nextFilters)) {
+              void refetch();
+              return;
+            }
+            setPage(1);
+            setSortBy(undefined);
+            setFilters(nextFilters);
+          }}
+        />
+      )}
 
       <ModelTestDialog
         open={testDialogOpen}

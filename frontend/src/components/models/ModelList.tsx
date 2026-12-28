@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Pencil, Play, Server, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Copy, ExternalLink, Pencil, Play, Server, Trash2 } from 'lucide-react';
 import { ModelListSortBy, ModelMapping, ModelStats, ModelType } from '@/types';
 import { getActiveStatus, formatDuration } from '@/lib/utils';
 
@@ -28,6 +28,7 @@ interface ModelListProps {
   statsByModel?: Record<string, ModelStats>;
   requestedModelSort?: ModelListSortBy;
   onRequestedModelSortChange: () => void;
+  onCopy: (requestedModel: string) => void;
   /** Edit callback */
   onEdit: (model: ModelMapping) => void;
   /** Delete callback */
@@ -46,6 +47,7 @@ export function ModelList({
   statsByModel,
   requestedModelSort,
   onRequestedModelSortChange,
+  onCopy,
   onEdit,
   onDelete,
   onTest,
@@ -221,6 +223,15 @@ export function ModelList({
                     title={t('list.testModel')}
                   >
                     <Play className="h-4 w-4" suppressHydrationWarning />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => onCopy(model.requested_model)}
+                    title={t('actions.copyModel')}
+                    aria-label={t('actions.copyModel')}
+                  >
+                    <Copy className="h-4 w-4" suppressHydrationWarning />
                   </Button>
                   <Button
                     variant="ghost"

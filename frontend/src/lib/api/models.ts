@@ -56,6 +56,13 @@ export async function getModel(requestedModel: string): Promise<ModelMapping> {
   return get<ModelMapping>(`${MODELS_URL}/${encodeURIComponent(requestedModel)}`);
 }
 
+export function copyModel(sourceModel: string, newName: string) {
+  return post<{ success: boolean }>(`${MODELS_URL}/copy`, {
+    source_model: sourceModel,
+    new_name: newName,
+  });
+}
+
 /**
  * Create Model Mapping
  * @param data - Creation data

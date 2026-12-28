@@ -574,7 +574,8 @@
       "cbClosed": "正常",
       "cbClosedTooltip": "点击屏蔽此供应商",
       "reorderFailed": "排序保存失败，请重试",
-      "copyProviderFailed": "未能复制供应商 {name}",
+      "copyFailed": "模型复制失败",
+      "copySuccess": "已复制为 {name}",
       "copyModelDescription": "输入新模型名称，将复制所有配置和供应商"
     },
     "providerForm": {
